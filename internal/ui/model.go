@@ -116,7 +116,8 @@ type Model struct {
 
 	// Marks for bulk operations. Keyed by domain UUID so marks
 	// survive sort/filter/refresh until the domain itself disappears.
-	marks map[string]bool
+	marks      map[string]bool
+	fleetMarks map[string]bool // fleet row keys include the owning host
 
 	// Grouping: when set, the list is rendered with group headers
 	// (and domains in folded groups are hidden from visibleDomains).
@@ -226,8 +227,8 @@ type Model struct {
 	allBackends       map[string]backend.Backend
 	allSnapshots      map[string]*lv.Snapshot
 	allErrs           map[string]error
-	fleetReturnFilter *string // fleet filter to restore after visiting a row's subview
-	fleetConfirm      tea.Cmd // confirmed command captures the displayed host and VM
+	fleetReturnFilter *string             // fleet filter to restore after visiting a row's subview
+	fleetConfirm      []fleetActionTarget // host-qualified targets fixed when the prompt opens
 	allSel            int
 
 	// Hosts view: two-step text input for the "a" (add host) flow.
@@ -467,10 +468,12 @@ type actionResultMsg struct {
 // count is the number of targets attempted; failed lists human-
 // readable per-target errors (at most a few shown in the flash).
 type bulkActionResultMsg struct {
-	uri    string
-	action string
-	count  int
-	failed []string
+	fleetHosts   map[string]string // nick to URI for fleet actions
+	singleTarget string            // host-qualified label for a single fleet action
+	uri          string
+	action       string
+	count        int
+	failed       []string
 }
 
 type detailLoadedMsg struct {
@@ -760,6 +763,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		delete(m.allErrs, msg.nick)
 		before := m.allRows()
 		m.allSnapshots[msg.nick] = msg.snap
+		m.pruneFleetMarks()
 		if m.allHistory[msg.nick] == nil {
 			m.allHistory[msg.nick] = make(map[string]*domHistory)
 		}
@@ -780,20 +784,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.allSel < 0 {
 			m.allSel = 0
-		}
-		return m, nil
-
-	case allActionResultMsg:
-		if msg.err != nil {
-			m.flashf("✗ %s %s@%s: %v", msg.action, msg.name, msg.nick, msg.err)
-		} else if msg.action == "pause" {
-			m.flashf("✓ paused %s@%s — press p to resume", msg.name, msg.nick)
-		} else {
-			m.flashf("✓ %s %s@%s", msg.action, msg.name, msg.nick)
-		}
-		// Re-sample just the affected host so the row state catches up.
-		if c, ok := m.allBackends[msg.nick]; ok {
-			return m, allRefreshOneCmd(msg.nick, c)
 		}
 		return m, nil
 
@@ -1042,11 +1032,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case bulkActionResultMsg:
-		if m.stale(msg.uri) {
+		if msg.fleetHosts == nil && m.stale(msg.uri) {
 			return m, nil
 		}
 		ok := msg.count - len(msg.failed)
 		switch {
+		case len(msg.failed) == 0 && msg.singleTarget != "":
+			m.flashf("✓ %s %s", msg.action, msg.singleTarget)
 		case len(msg.failed) == 0:
 			m.flashf("✓ %s %d VMs", msg.action, msg.count)
 		case ok == 0:
@@ -1055,6 +1047,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		default:
 			m.flashf("%s: %d ok, %d failed — %s",
 				msg.action, ok, len(msg.failed), bulkFailSummary(msg.failed))
+		}
+		if msg.fleetHosts != nil {
+			var cmds []tea.Cmd
+			for nick, uri := range msg.fleetHosts {
+				if c := m.allBackends[nick]; c != nil && c.URI() == uri {
+					cmds = append(cmds, allRefreshOneCmd(nick, c))
+				}
+			}
+			return m, tea.Batch(cmds...)
 		}
 		// Refresh the snapshot so the table reflects the new states.
 		return m, loadCmd(m.client)
@@ -1282,7 +1283,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	doms := m.visibleDomains()
+	if handled, cmd := m.handleVMSelectionKey(msg.String()); handled {
+		return m, cmd
+	}
 
 	switch msg.String() {
 	case "q", "ctrl+c":
@@ -1296,20 +1299,6 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case ":":
 		m.commanding = true
 		m.command = ""
-		return m, nil
-
-	// Mark management for bulk operations. shift+space clears all
-	// marks — unreliable on most terminals, so Esc is the dependable
-	// path and :mark none the palette fallback.
-	case " ":
-		return m.doSpace(doms)
-
-	case "shift+space":
-		m.clearMarks()
-		return m, nil
-
-	case "*":
-		m.invertMarksVisible()
 		return m, nil
 
 	case "z":
@@ -1328,103 +1317,8 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	// Numeric prefix: digits accumulate a count consumed by the next
-	// motion key. "0" is a digit only when a count is already pending
-	// — otherwise it has no binding, so leading zeros never start a
-	// phantom count.
-	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-		m.accumulateCount(msg.String()[0] - '0')
-		return m, nil
-	case "0":
-		if m.pendingCount > 0 {
-			m.accumulateCount(0)
-		}
-		return m, nil
-
-	case "j", "down":
-		n := m.consumeCount()
-		m.lastDir = +1
-		m.selected += n
-		if m.selected >= len(doms) {
-			m.selected = len(doms) - 1
-		}
-		return m, tea.Batch(m.maybeFetchSwap(), m.maybeFetchGuestUptime())
-
-	case "k", "up":
-		n := m.consumeCount()
-		m.lastDir = -1
-		m.selected -= n
-		if m.selected < 0 {
-			m.selected = 0
-		}
-		return m, tea.Batch(m.maybeFetchSwap(), m.maybeFetchGuestUptime())
-
-	case "g", "home":
-		m.pendingCount = 0
-		m.lastDir = +1 // from the top, only down makes sense
-		m.selected = 0
-		return m, nil
-
-	case "G", "end":
-		// With a count, jump to row N (1-indexed), vim-style.
-		if n := m.consumeCount(); n > 1 {
-			m.selected = n - 1
-			if m.selected >= len(doms) {
-				m.selected = len(doms) - 1
-			}
-			if m.selected < 0 {
-				m.selected = 0
-			}
-			m.lastDir = +1
-			return m, nil
-		}
-		m.lastDir = -1 // from the bottom, only up makes sense
-		if len(doms) > 0 {
-			m.selected = len(doms) - 1
-		}
-		return m, nil
-
-	case "ctrl+d", "pgdown":
-		step := m.consumeCount()
-		if step == 1 {
-			step = 10
-		}
-		m.lastDir = +1
-		m.selected += step
-		if m.selected >= len(doms) {
-			m.selected = len(doms) - 1
-		}
-		return m, nil
-
-	case "ctrl+u", "pgup":
-		step := m.consumeCount()
-		if step == 1 {
-			step = 10
-		}
-		m.lastDir = -1
-		m.selected -= step
-		if m.selected < 0 {
-			m.selected = 0
-		}
-		return m, nil
-
 	case "/":
 		m.filtering = true
-		m.filter = ""
-		return m, nil
-
-	case "esc":
-		// Return to a quiet state, one layer at a time: a pending
-		// count first, marks next, then any active filter. Vim-like
-		// "back to normal" semantics.
-		if m.pendingCount > 0 {
-			m.pendingCount = 0
-			return m, nil
-		}
-		if m.markCount() > 0 {
-			m.clearMarks()
-			return m, nil
-		}
 		m.filter = ""
 		return m, nil
 
@@ -1833,6 +1727,18 @@ func (m Model) handleDetailSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if len(m.fleetConfirm) > 0 {
+		action := m.confirmAction
+		key := msg.String()
+		var cmd tea.Cmd
+		if key == "y" || key == "Y" || (action == "undefine" && key == "d") {
+			cmd = m.fleetActionCmd(action, m.fleetConfirm, key == "d", m.confirmBulk)
+		} else {
+			m.flashf("cancelled")
+		}
+		m.resetConfirm()
+		return m, cmd
+	}
 	// Undefine has a two-choice prompt: y = keep disks, d = delete storage.
 	if m.confirmAction == "undefine" && msg.String() == "d" {
 		if m.confirmBulk {
@@ -1944,6 +1850,7 @@ func (m Model) handleConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // so no stale confirmName or confirmTargets can bleed into the next
 // action.
 func (m *Model) resetConfirm() {
+	m.fleetConfirm = nil
 	m.confirming = false
 	m.confirmAction = ""
 	m.confirmName = ""
@@ -1952,6 +1859,8 @@ func (m *Model) resetConfirm() {
 }
 
 func (m *Model) resetTypedConfirm() {
+	m.fleetConfirm = nil
+	m.confirmName = ""
 	m.confirmTyping = false
 	m.confirmTypingAction = ""
 	m.confirmTypingExpect = ""
@@ -1982,6 +1891,11 @@ func (m Model) handleTypedConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.resetTypedConfirm()
 			m.flashf("phrase mismatch — cancelled")
 			return m, nil
+		}
+		if len(m.fleetConfirm) > 0 {
+			cmd := m.fleetActionCmd(m.confirmTypingAction, m.fleetConfirm, withDelete, true)
+			m.resetTypedConfirm()
+			return m, cmd
 		}
 		names := m.confirmTargets
 		action := m.confirmTypingAction
@@ -2319,53 +2233,63 @@ func (m *Model) warnSingleTargetWithMarks(action string) {
 
 // ──────────────────────────── Marks ──────────────────────────────────────────
 
-func (m Model) isMarked(uuid string) bool {
-	return m.marks[uuid]
+func (m Model) activeMarks() map[string]bool {
+	if m.fleetMain {
+		return m.fleetMarks
+	}
+	return m.marks
 }
 
-func (m Model) markCount() int { return len(m.marks) }
+func (m Model) isMarked(key string) bool { return m.activeMarks()[key] }
+func (m Model) markCount() int           { return len(m.activeMarks()) }
 
-func (m *Model) toggleMark(uuid string) {
-	if uuid == "" {
+func (m *Model) setMark(key string, marked bool) {
+	if key == "" {
 		return
 	}
-	if m.marks == nil {
-		m.marks = make(map[string]bool)
+	marks := m.activeMarks()
+	if !marked {
+		delete(marks, key)
+		return
 	}
-	if m.marks[uuid] {
-		delete(m.marks, uuid)
-	} else {
-		m.marks[uuid] = true
-	}
-}
-
-func (m *Model) clearMarks() {
-	m.marks = make(map[string]bool)
-}
-
-// markAllVisible marks every domain currently shown by the active
-// filter. Hidden-by-filter domains are left untouched.
-func (m *Model) markAllVisible() {
-	if m.marks == nil {
-		m.marks = make(map[string]bool)
-	}
-	for _, d := range m.visibleDomains() {
-		m.marks[d.UUID] = true
-	}
-}
-
-// invertMarksVisible flips the mark on every currently visible domain.
-// Marks on hidden-by-filter domains are preserved as-is.
-func (m *Model) invertMarksVisible() {
-	if m.marks == nil {
-		m.marks = make(map[string]bool)
-	}
-	for _, d := range m.visibleDomains() {
-		if m.marks[d.UUID] {
-			delete(m.marks, d.UUID)
+	if marks == nil {
+		marks = make(map[string]bool)
+		if m.fleetMain {
+			m.fleetMarks = marks
 		} else {
-			m.marks[d.UUID] = true
+			m.marks = marks
 		}
+	}
+	marks[key] = true
+}
+
+func (m *Model) toggleMark(key string) { m.setMark(key, !m.isMarked(key)) }
+func (m *Model) clearMarks()           { clear(m.activeMarks()) }
+
+// visibleMarkKeys follows the table's filter and sort order in either scope.
+func (m Model) visibleMarkKeys() []string {
+	var keys []string
+	if m.fleetMain {
+		for _, r := range m.allRows() {
+			keys = append(keys, r.markKey())
+		}
+	} else {
+		for _, d := range m.visibleDomains() {
+			keys = append(keys, d.UUID)
+		}
+	}
+	return keys
+}
+
+func (m *Model) markAllVisible() {
+	for _, key := range m.visibleMarkKeys() {
+		m.setMark(key, true)
+	}
+}
+
+func (m *Model) invertMarksVisible() {
+	for _, key := range m.visibleMarkKeys() {
+		m.toggleMark(key)
 	}
 }
 
@@ -2391,16 +2315,16 @@ func (m *Model) pruneMarks() {
 // the current filter. Used in the confirmation text for bulk actions
 // so the master is never blindsided by hidden victims.
 func (m Model) marksHiddenByFilter() int {
-	if len(m.marks) == 0 {
+	hidden := m.markCount()
+	if hidden == 0 {
 		return 0
 	}
-	visible := make(map[string]bool, len(m.marks))
-	for _, d := range m.visibleDomains() {
-		if m.marks[d.UUID] {
-			visible[d.UUID] = true
+	for _, key := range m.visibleMarkKeys() {
+		if m.isMarked(key) {
+			hidden--
 		}
 	}
-	return len(m.marks) - len(visible)
+	return hidden
 }
 
 // markedDomainsInStates returns the names of marked domains whose
@@ -2458,39 +2382,92 @@ func (m Model) dirOrDown() int {
 	return +1
 }
 
-// doSpace handles SPACE in the main list: toggle the mark on the
-// cursor row and advance `n` times (from the pending count, default
-// 1). Direction follows m.markAdvance:
-//   - "directional" / "" — last cursor motion (default).
-//   - "down"             — always advance down.
-//   - "none"             — pure toggle, cursor stays put.
-//
-// Leaves lastDir untouched so a run of SPACEs keeps travelling.
-func (m Model) doSpace(doms []lv.Domain) (tea.Model, tea.Cmd) {
+// handleVMSelectionKey shares the main table's cursor and mark semantics
+// between single-host and fleet scopes. Modal input is handled by callers.
+func (m *Model) handleVMSelectionKey(key string) (bool, tea.Cmd) {
+	cursor := &m.selected
+	if m.fleetMain {
+		cursor = &m.allSel
+	}
+	switch key {
+	case "1", "2", "3", "4", "5", "6", "7", "8", "9", "0":
+		if key != "0" || m.pendingCount > 0 {
+			m.accumulateCount(key[0] - '0')
+		}
+	case " ":
+		m.doSpace(m.visibleMarkKeys(), cursor)
+	case "*":
+		m.invertMarksVisible()
+	case "shift+space":
+		m.clearMarks()
+	case "esc":
+		switch {
+		case m.pendingCount > 0:
+			m.pendingCount = 0
+		case m.markCount() > 0:
+			m.clearMarks()
+		default:
+			m.filter = ""
+		}
+	case "j", "down", "k", "up", "g", "home", "G", "end", "ctrl+d", "pgdown", "ctrl+u", "pgup":
+		rows := 0
+		if m.fleetMain {
+			rows = len(m.allRows())
+		} else {
+			rows = len(m.visibleDomains())
+		}
+		last := max(0, rows-1)
+		n := m.consumeCount()
+		switch key {
+		case "g", "home":
+			*cursor, m.lastDir = 0, 1
+		case "G", "end":
+			if n > 1 {
+				*cursor, m.lastDir = min(n-1, last), 1
+			} else {
+				*cursor, m.lastDir = last, -1
+			}
+		default:
+			if n == 1 && (key == "pgdown" || key == "ctrl+d" || key == "pgup" || key == "ctrl+u") {
+				n = 10
+				if m.fleetMain {
+					start, end := m.allViewport(rows)
+					n = max(1, end-start)
+				}
+			}
+			m.lastDir = 1
+			if key == "k" || key == "up" || key == "pgup" || key == "ctrl+u" {
+				m.lastDir = -1
+			}
+			*cursor = min(last, max(0, *cursor+m.lastDir*n))
+			if !m.fleetMain && (key == "j" || key == "down" || key == "k" || key == "up") {
+				return true, tea.Batch(m.maybeFetchSwap(), m.maybeFetchGuestUptime())
+			}
+		}
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+// SPACE toggles the selected row and advances according to mark_advance.
+// A count repeats the same operator for each step.
+func (m *Model) doSpace(keys []string, cursor *int) {
 	n := m.consumeCount()
-	stay := m.markAdvance == "none"
-	dir := +1
-	if !stay && m.markAdvance != "down" {
-		dir = m.dirOrDown()
+	if *cursor < 0 || *cursor >= len(keys) {
+		return
+	}
+	dir := m.dirOrDown()
+	switch m.markAdvance {
+	case "none":
+		dir = 0
+	case "down":
+		dir = 1
 	}
 	for i := 0; i < n; i++ {
-		if d, ok := m.currentDomain(); ok {
-			m.toggleMark(d.UUID)
-		}
-		if stay {
-			continue
-		}
-		if dir == +1 {
-			if m.selected < len(doms)-1 {
-				m.selected++
-			}
-		} else {
-			if m.selected > 0 {
-				m.selected--
-			}
-		}
+		m.toggleMark(keys[*cursor])
+		*cursor = max(0, min(len(keys)-1, *cursor+dir))
 	}
-	return m, nil
 }
 
 // bridgeRate caches the previous BridgeStats reading for a single
@@ -3124,15 +3101,11 @@ func (m Model) execCommand(cmd string) (Model, tea.Cmd) {
 			}
 			return next, tea.Batch(load, action)
 		case "resume":
-			if row, client, ok := m.currentAllTarget(); ok && row.dom.State == lv.StatePaused {
-				return m, allActionCmd(row.host, "resume", row.dom.Name, client, client.Resume)
-			}
-			m.flashf("no paused VM selected")
-			return m, nil
+			return m.beginFleetAction("resume")
 		}
 		if fields := strings.Fields(cmd); len(fields) > 0 {
 			switch fields[0] {
-			case "mark", "unmark", "group", "export":
+			case "group", "export":
 				m.flashf("select a host with :host for %s", fields[0])
 				return m, nil
 			}

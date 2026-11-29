@@ -1,6 +1,9 @@
 package ui
 
 import (
+	"fmt"
+	tea "github.com/charmbracelet/bubbletea"
+	"strings"
 	"testing"
 
 	"github.com/llcoolkm/dirt/internal/backend"
@@ -12,13 +15,29 @@ type fleetActionBackend struct {
 	backend.Backend
 	uri      string
 	shutdown string
+	calls    []string
 }
 
 func (b *fleetActionBackend) URI() string { return b.uri }
 func (b *fleetActionBackend) Close()      {}
 func (b *fleetActionBackend) Shutdown(name string) error {
 	b.shutdown = name
+	b.calls = append(b.calls, "shutdown "+name)
 	return nil
+}
+
+func (b *fleetActionBackend) record(action, name string) error {
+	b.calls = append(b.calls, action+" "+name)
+	return nil
+}
+func (b *fleetActionBackend) Start(name string) error    { return b.record("start", name) }
+func (b *fleetActionBackend) Reboot(name string) error   { return b.record("reboot", name) }
+func (b *fleetActionBackend) Destroy(name string) error  { return b.record("destroy", name) }
+func (b *fleetActionBackend) Suspend(name string) error  { return b.record("pause", name) }
+func (b *fleetActionBackend) Resume(name string) error   { return b.record("resume", name) }
+func (b *fleetActionBackend) Undefine(name string) error { return b.record("undefine", name) }
+func (b *fleetActionBackend) UndefineAndDelete(name string) ([]string, error) {
+	return nil, b.record("undefine+delete", name)
 }
 
 func fleetActionFixture() (Model, *fleetActionBackend, *fleetActionBackend) {
@@ -180,5 +199,110 @@ func TestHostEnterOverridesEditedMarks(t *testing.T) {
 	}
 	if m.mode != viewMain || m.fleetMain || m.hostMarksChanged || m.client != a || !m.hostMarks["a"] {
 		t.Fatal("Enter should open just the selected host and retain marks for :fleet")
+	}
+}
+
+func TestMarkedFleetLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		key, action, confirm string
+		state                lv.State
+	}{
+		{"s", "start", "", lv.StateShutoff},
+		{"S", "shutdown", "Y", lv.StateRunning},
+		{"R", "reboot", "y", lv.StateRunning},
+		{"D", "destroy", "y", lv.StateRunning},
+		{"p", "pause", "y", lv.StateRunning},
+		{"resume", "resume", "", lv.StatePaused},
+		{"U", "undefine", "y", lv.StateCrashed},
+		{"U", "undefine+delete", "d", lv.StateShutoff},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			m, a, b := fleetActionFixture()
+			for _, host := range []string{"a", "b"} {
+				m.allSnapshots[host] = &lv.Snapshot{Domains: []lv.Domain{
+					{Name: "dup", UUID: "same", State: tc.state},
+					{Name: "skip", UUID: "skip", State: lv.StateNoState},
+				}}
+			}
+			m.markAllVisible()
+			m.filter = "no-such-vm"
+			var cmd func() tea.Msg
+			if tc.key == "resume" {
+				m, cmd = m.execCommand("resume")
+			} else {
+				next, action := m.Update(keyMsg(tc.key))
+				m, cmd = next.(Model), action
+			}
+			if tc.confirm != "" {
+				if cmd != nil || !m.confirming || !m.confirmBulk || !strings.Contains(m.statusView(), "2 hidden") {
+					t.Fatalf("expected confirmation for both hidden VMs: %q", m.statusView())
+				}
+				m.clearMarks() // confirmation retains the original eligible targets
+				_, cmd = m.Update(keyMsg(tc.confirm))
+			}
+			if cmd == nil {
+				t.Fatal("missing lifecycle dispatch")
+			}
+			result := cmd().(bulkActionResultMsg)
+			if result.count != 2 || len(result.failed) != 0 || len(result.fleetHosts) != 2 {
+				t.Fatalf("bad result: %+v", result)
+			}
+			for _, backend := range []*fleetActionBackend{a, b} {
+				if len(backend.calls) != 1 || backend.calls[0] != tc.action+" dup" {
+					t.Fatalf("%s received %v", backend.uri, backend.calls)
+				}
+			}
+		})
+	}
+}
+
+func TestFleetTypedUndefineAndCancel(t *testing.T) {
+	for _, phrase := range []string{"undefine 20", "undefine 21 delete"} {
+		m, a, b := fleetActionFixture()
+		m.allSnapshots = map[string]*lv.Snapshot{"a": {}, "b": {}}
+		for i := 0; i <= bulkUndefineCeiling; i++ {
+			host := []string{"a", "b"}[i%2]
+			name := fmt.Sprintf("vm%d", i)
+			snap := m.allSnapshots[host]
+			snap.Domains = append(snap.Domains, lv.Domain{Name: name, UUID: name, State: lv.StateShutoff})
+		}
+		m.markAllVisible()
+		m.filter = "no-such-vm"
+		next, cmd := m.Update(keyMsg("U"))
+		m = next.(Model)
+		if cmd != nil || !m.confirmTyping || !strings.Contains(m.statusView(), "21 hidden") {
+			t.Fatalf("expected typed confirmation: %q", m.statusView())
+		}
+		for _, r := range phrase {
+			next, _ = m.Update(keyMsg(string(r)))
+			m = next.(Model)
+		}
+		next, cmd = m.Update(keyMsg("enter"))
+		if next.(Model).fleetConfirm != nil {
+			t.Fatal("target list survived confirmation")
+		}
+		if phrase == "undefine 20" {
+			if cmd != nil {
+				t.Fatal("wrong phrase dispatched")
+			}
+			continue
+		}
+		result := cmd().(bulkActionResultMsg)
+		if len(result.failed) != 0 || len(a.calls)+len(b.calls) != 21 || result.action != "undefine+delete" {
+			t.Fatalf("typed delete did not target exactly the captured VMs: %+v", result)
+		}
+	}
+}
+
+func TestFleetConfirmSkipsReusedVMName(t *testing.T) {
+	m, a, b := fleetActionFixture()
+	m.markAllVisible()
+	next, _ := m.Update(keyMsg("D"))
+	m = next.(Model)
+	m.allSnapshots["b"] = &lv.Snapshot{Domains: []lv.Domain{{Name: "duplicate", UUID: "replacement", State: lv.StateRunning}}}
+	_, cmd := m.Update(keyMsg("y"))
+	result := cmd().(bulkActionResultMsg)
+	if len(result.failed) != 1 || len(a.calls) != 1 || len(b.calls) != 0 {
+		t.Fatalf("replacement VM received captured action: %+v a=%v b=%v", result, a.calls, b.calls)
 	}
 }

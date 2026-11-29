@@ -185,8 +185,12 @@ func (m Model) statusView() string {
 	// Typed confirmation for bulk-undefine above the ceiling.
 	if m.confirmTyping {
 		cursor := lipgloss.NewStyle().Foreground(colAccent).Render("█")
-		prompt := errorStyle.Render(fmt.Sprintf(" ⚠ type “%s” to confirm (add “ delete” to also remove storage): ",
-			m.confirmTypingExpect)) +
+		scope := ""
+		if m.fleetConfirm != nil {
+			scope = m.confirmName + " · "
+		}
+		prompt := errorStyle.Render(fmt.Sprintf(" ⚠ %stype “%s” to confirm (add “ delete” to also remove storage): ",
+			scope, m.confirmTypingExpect)) +
 			m.confirmTypingInput + cursor
 		return statusBar.Width(width).Render(prompt)
 	}
@@ -194,7 +198,7 @@ func (m Model) statusView() string {
 	// Confirm dialog takes precedence after filter.
 	if m.confirming {
 		target := m.confirmName
-		if m.confirmBulk {
+		if m.confirmBulk && m.fleetConfirm == nil {
 			target = fmt.Sprintf("%d VMs", len(m.confirmTargets))
 			if h := m.marksHiddenByFilter(); h > 0 {
 				target = fmt.Sprintf("%d VMs (%d hidden by filter)", len(m.confirmTargets), h)
@@ -227,10 +231,7 @@ func (m Model) statusView() string {
 	if m.fleetMain && m.filter != "" {
 		hints = " " + headerLabel.Render("/"+m.filter+" ") + hints
 	}
-	if !m.fleetMain {
-		hints = withMarkIndicator(hints, m, width)
-	}
-	return statusBar.Width(width).Render(hints)
+	return statusBar.Width(width).Render(withMarkIndicator(hints, m, width))
 }
 
 // withMarkIndicator pins a vim-style tag to the right edge of the
@@ -471,11 +472,10 @@ func (m Model) shortHelp() string {
 		hint("Enter", " info"),
 		hint("x", " xml"),
 		hint("U", " undefine"),
+		hint("space", " mark"),
 	}
 	if m.fleetMain {
 		hints = append(hints, hint("F5", " refresh"))
-	} else {
-		hints = append(hints, hint("space", " mark"))
 	}
 	hints = append(hints,
 		hint(":", " cmd"),

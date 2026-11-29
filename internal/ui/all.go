@@ -23,6 +23,14 @@ type allRow struct {
 	dom  lv.Domain
 }
 
+// markKey distinguishes guests that share a UUID on different hosts.
+func (r allRow) markKey() string {
+	if r.dom.UUID == "" {
+		return ""
+	}
+	return r.host + "\x00" + r.dom.UUID
+}
+
 // ────────────────────────── Messages ──────────────────────────
 
 // allBackendOpenedMsg arrives once per host as the connection
@@ -41,16 +49,6 @@ type allSnapshotMsg struct {
 	uri  string
 	snap *lv.Snapshot
 	err  error
-}
-
-// allActionResultMsg is an action (start, shutdown, reboot, suspend,
-// resume) completing on a domain inside the aggregated view. The nick
-// lets us refresh just the affected host instead of every backend.
-type allActionResultMsg struct {
-	nick   string
-	action string
-	name   string
-	err    error
 }
 
 // ────────────────────────── Commands ──────────────────────────
@@ -88,18 +86,6 @@ func allRefreshOneCmd(nick string, c backend.Backend) tea.Cmd {
 	return func() tea.Msg {
 		snap, err := c.Snapshot()
 		return allSnapshotMsg{nick: nick, uri: c.URI(), snap: snap, err: err}
-	}
-}
-
-// allActionCmd dispatches an action against the named domain on the
-// given backend. Returns an allActionResultMsg tagged with the host
-// nick so the post-action refresh can target the right host.
-func allActionCmd(nick, action, name string, c backend.Backend, fn func(string) error) tea.Cmd {
-	if c == nil {
-		return nil
-	}
-	return func() tea.Msg {
-		return allActionResultMsg{nick: nick, action: action, name: name, err: fn(name)}
 	}
 }
 
@@ -238,7 +224,7 @@ func (m Model) allView() string {
 	start, end := m.allViewport(len(all))
 	for i := start; i < end; i++ {
 		r := all[i]
-		rows = append(rows, renderVMTableRow(cols, r.dom, m.allHistory[r.host][r.dom.UUID], lv.GuestUptime{}, i == m.allSel, false, r.host))
+		rows = append(rows, renderVMTableRow(cols, r.dom, m.allHistory[r.host][r.dom.UUID], lv.GuestUptime{}, i == m.allSel, m.isMarked(r.markKey()), r.host))
 	}
 	if len(all) == 0 {
 		hint := "no VMs" + filterSuffix(m.filter)
@@ -434,6 +420,28 @@ func (m *Model) pruneUnmarkedBackends(keep []config.Host) {
 			delete(m.allErrs, nick)
 		}
 	}
+	m.pruneFleetMarks()
+}
+
+// pruneFleetMarks retains only VMs still present on a host in the dashboard.
+// Work from snapshots so filtering a row out keeps its mark.
+func (m *Model) pruneFleetMarks() {
+	if len(m.fleetMarks) == 0 {
+		return
+	}
+	remaining := make(map[string]bool, len(m.fleetMarks))
+	for host, snap := range m.allSnapshots {
+		if snap == nil {
+			continue
+		}
+		for _, d := range snap.Domains {
+			key := (allRow{host: host, dom: d}).markKey()
+			if m.fleetMarks[key] {
+				remaining[key] = true
+			}
+		}
+	}
+	m.fleetMarks = remaining
 }
 
 // Close releases the current connection and every fleet connection.
@@ -456,15 +464,14 @@ func (m Model) handleAllKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.filtering {
 		return m.handleFilterKey(msg)
 	}
-	if m.fleetConfirm != nil {
-		cmd := m.fleetConfirm
-		m.fleetConfirm = nil
-		m.confirming = false
-		m.confirmName, m.confirmAction = "", ""
-		if msg.String() == "y" {
-			return m, cmd
-		}
-		return m, nil
+	if m.confirmTyping {
+		return m.handleTypedConfirmKey(msg)
+	}
+	if m.confirming {
+		return m.handleConfirmKey(msg)
+	}
+	if handled, cmd := m.handleVMSelectionKey(msg.String()); handled {
+		return m, cmd
 	}
 	switch msg.String() {
 	case "q", "ctrl+c":
@@ -472,9 +479,6 @@ func (m Model) handleAllKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.prevMode = m.mode
 		m.mode = viewHelp
-		return m, nil
-	case "esc":
-		m.filter = ""
 		return m, nil
 	case "/":
 		m.filtering = true
@@ -487,36 +491,19 @@ func (m Model) handleAllKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "r", "f5", "F5":
 		return m.enterAllView()
-	case "s", "S", "R", "p":
-		row, client, ok := m.currentAllTarget()
-		if !ok {
-			return m, nil
-		}
-		var action string
-		var fn func(string) error
-		switch msg.String() {
-		case "s":
-			if row.dom.State != lv.StateRunning {
-				return m, allActionCmd(row.host, "start", row.dom.Name, client, client.Start)
-			}
-		case "S":
-			action, fn = "shutdown", client.Shutdown
-		case "R":
-			action, fn = "reboot", client.Reboot
-		case "p":
-			if row.dom.State == lv.StatePaused {
-				return m, allActionCmd(row.host, "resume", row.dom.Name, client, client.Resume)
-			}
-			action, fn = "pause", client.Suspend
-		}
-		if fn != nil && row.dom.State == lv.StateRunning {
-			m.confirming = true
-			m.confirmAction = action
-			m.confirmName = row.dom.Name + "@" + row.host
-			m.fleetConfirm = allActionCmd(row.host, action, row.dom.Name, client, fn)
-		}
-		return m, nil
-	case "enter", "x", "o", "c", "v", "e", "D", "U", "A", "X", "C", "M":
+	case "s":
+		return m.beginFleetAction("start")
+	case "S":
+		return m.beginFleetAction("shutdown")
+	case "R":
+		return m.beginFleetAction("reboot")
+	case "p":
+		return m.beginFleetAction("pause")
+	case "D":
+		return m.beginFleetAction("destroy")
+	case "U":
+		return m.beginFleetAction("undefine")
+	case "enter", "x", "o", "c", "v", "e", "A", "X", "C", "M":
 		focused, load, ok := m.focusFleetRow()
 		if !ok {
 			return focused, nil
@@ -528,17 +515,9 @@ func (m Model) handleAllKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			drilled.fleetReturnFilter = &filter
 		}
 		return drilled, tea.Batch(load, action)
-	case " ", "*", "z":
-		m.flashf("select a host with :host for marking and grouping")
-		return m, nil
-	case "pgdown", "ctrl+d":
-		m.allSel = max(0, min(len(m.allRows())-1, m.allSel+m.listBodyHeight()))
-		return m, nil
-	case "pgup", "ctrl+u":
-		m.allSel = max(0, m.allSel-m.listBodyHeight())
-		return m, nil
+	case "z":
+		m.flashf("select a host with :host for grouping")
 	}
-	navSelect(msg.String(), &m.allSel, len(m.allRows()))
 	return m, nil
 }
 
