@@ -13,3 +13,7 @@ Use the linked GitHub Project for progress. Add active issues and PRs at intake,
 At release closeout publish one machine-readable verification receipt from the verification step, linked from the release PR or tracking issue, with tag, full commit SHA, signature and asset-check results where applicable. Any release observer must consume that same receipt. Never attest verification that was not performed.
 
 Update routine tracking directly under existing authority. Escalate only a real scope, authorization or product decision the agents cannot resolve. New work should carry its own tracking; avoid blanket historical backfills.
+
+## Build, test and release
+
+Run builds, the full race-enabled test suite, and releases through GitHub Actions on GitHub-hosted runners as defined in `.github/workflows/ci.yml`. This repository is public. Never use self-hosted runners, including ARC runners. Limit local verification to quick checks such as `go vet` and targeted `go test -run` invocations.
