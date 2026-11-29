@@ -2027,6 +2027,15 @@ func (m Model) lessDomain(a, b lv.Domain) bool {
 	return m.lessDomainMetrics(a, b, m.history[a.UUID], m.history[b.UUID], m.guestUptime[a.Name], m.guestUptime[b.Name])
 }
 
+// listSortColumn is the sort applied to a single host's VM list. That list
+// has no HOST column, so a fleet host sort orders it by VM name instead.
+func (m Model) listSortColumn() sortColumn {
+	if m.sortColumn == sortByHost {
+		return sortByName
+	}
+	return m.sortColumn
+}
+
 func (m Model) lessDomainMetrics(a, b lv.Domain, ha, hb *domHistory, uptimeA, uptimeB lv.GuestUptime) bool {
 	flip := func(v bool) bool {
 		if m.sortDesc {
@@ -2034,7 +2043,7 @@ func (m Model) lessDomainMetrics(a, b lv.Domain, ha, hb *domHistory, uptimeA, up
 		}
 		return v
 	}
-	switch m.sortColumn {
+	switch m.listSortColumn() {
 	case sortByName:
 		return a.Name != b.Name && flip(a.Name < b.Name)
 	case sortByState:
