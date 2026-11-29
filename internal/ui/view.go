@@ -224,7 +224,7 @@ func (m Model) statusView() string {
 	}
 
 	if m.fleetMain {
-		hints := key("Enter") + " info  " + key(":host") + " select host  " + key("s/S") + " start/stop  " + key("R") + " reboot  " + key("p") + " pause/resume  " + key("F5") + " refresh  " + key("?") + " help  " + key("q") + " quit"
+		hints := key("Enter") + " info  " + key(":") + " cmd  " + key("s/S") + " start/stop  " + key("R") + " reboot  " + key("p") + " pause/resume  " + key("F5") + " refresh  " + key("?") + " help  " + key("q") + " quit"
 		if m.filter != "" {
 			hints = headerLabel.Render("/"+m.filter+"  ") + hints
 		}
