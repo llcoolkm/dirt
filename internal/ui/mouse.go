@@ -195,7 +195,8 @@ func (m Model) headerClickSort(x int) Model {
 			if c.sort == 0 {
 				return m
 			}
-			if m.sortColumn == c.sort {
+			if m.listSortColumn() == c.sort {
+				m.sortColumn = c.sort
 				m.sortDesc = !m.sortDesc
 			} else {
 				m.sortColumn = c.sort

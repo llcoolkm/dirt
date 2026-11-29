@@ -304,7 +304,7 @@ func (m Model) listView() string {
 	}
 	nCols := fitColumns(cols, inner)
 
-	header := renderHeaderRow(cols, m.sortColumn, m.sortDesc, nCols)
+	header := renderHeaderRow(cols, m.listSortColumn(), m.sortDesc, nCols)
 
 	if len(doms) == 0 {
 		empty := lipgloss.NewStyle().Foreground(colDimmed).Italic(true).
