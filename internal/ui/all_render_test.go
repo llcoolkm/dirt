@@ -2,17 +2,19 @@ package ui
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/llcoolkm/dirt/internal/backend"
 	"github.com/llcoolkm/dirt/internal/lv"
 )
 
 func allRenderFixture() Model {
 	return Model{
-		mode: viewAll,
-		// nil values are fine — the render code only counts entries.
+		mode:      viewMain,
+		fleetMain: true,
 		allBackends: map[string]backend.Backend{
 			"lab1": nil,
 			"prod": nil,
@@ -56,7 +58,8 @@ func TestAllViewFilterReducesRows(t *testing.T) {
 
 func TestAllViewShowsConnectingHintBeforeAnyData(t *testing.T) {
 	m := Model{
-		mode:         viewAll,
+		mode:         viewMain,
+		fleetMain:    true,
 		allBackends:  map[string]backend.Backend{},
 		allSnapshots: map[string]*lv.Snapshot{},
 		allErrs:      map[string]error{},
@@ -75,5 +78,64 @@ func TestAllViewSurfacesPerHostErrors(t *testing.T) {
 	out := stripANSI(m.allView())
 	if !strings.Contains(out, "lab1") || !strings.Contains(out, "connection refused") {
 		t.Errorf("expected per-host error footer, got:\n%s", out)
+	}
+}
+
+func TestFleetDashboardUsesConfiguredColumnsAndSelectedHostMetrics(t *testing.T) {
+	m := allRenderFixture()
+	m.activeColumns = filterActiveColumns(vmColumns, map[string]bool{"os": false})
+	for host := range m.allSnapshots {
+		m.allSnapshots[host].Domains = []lv.Domain{{Name: "guest", UUID: "shared", State: lv.StateRunning}}
+	}
+	m.allHistory = map[string]map[string]*domHistory{
+		"lab1": {"shared": {cpu: []float64{10.5}}},
+		"prod": {"shared": {cpu: []float64{41.5}}},
+	}
+	m = m.execSortCommand("cpu")
+	if got := m.allRows()[0].host; got != "prod" {
+		t.Fatalf("CPU sort selected %q", got)
+	}
+	out := stripANSI(m.View())
+	for _, want := range []string{"host: prod", "41.5%", "10.5%", "HOST", "CPU%", "guest"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in dashboard:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, " OS ") || strings.Contains(out, "install qemu-guest-agent") {
+		t.Errorf("unexpected column or missing-agent hint:\n%s", out)
+	}
+	m = m.allHeaderClick(3)
+	if m.sortColumn != sortByName {
+		t.Fatal("first column should sort by VM name")
+	}
+	hostX := 3 + colNameW + 2
+	m = m.allHeaderClick(hostX)
+	m = m.allHeaderClick(hostX)
+	if !m.sortDesc || m.sortColumn != sortByHost || m.allRows()[0].host != "prod" {
+		t.Error("clicking HOST twice did not sort hosts descending")
+	}
+}
+
+func TestFleetViewportFitsSmallTerminalAndKeepsSelectionVisible(t *testing.T) {
+	m := allRenderFixture()
+	m.width, m.height = 37, 12
+	m.allSnapshots["lab1"].Domains = nil
+	for i := 0; i < 30; i++ {
+		m.allSnapshots["lab1"].Domains = append(m.allSnapshots["lab1"].Domains, lv.Domain{Name: fmt.Sprintf("guest-%02d", i)})
+	}
+	m = m.execSortCommand("name")
+	m.allSel = 25
+	lines := strings.Split(m.View(), "\n")
+	if len(lines) > m.height {
+		t.Fatalf("rendered %d lines for height %d", len(lines), m.height)
+	}
+	for _, line := range lines {
+		if ansi.StringWidth(line) > m.width {
+			t.Fatalf("row wider than terminal: %q", line)
+		}
+	}
+	table := strings.Join(lines[m.allHeaderHeight()+1:], "\n")
+	if !strings.Contains(table, "guest-25") || strings.Contains(table, "guest-00") {
+		t.Fatalf("wrong fleet viewport:\n%s", table)
 	}
 }

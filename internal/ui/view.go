@@ -12,12 +12,27 @@ import (
 // View is the root render — composes header, list, and status bar,
 // or shows the detail / help / splash overlays as appropriate.
 func (m Model) View() string {
-	if m.err != nil && m.snap == nil {
+	if m.mode != viewMain && m.commanding {
+		// Subviews have their own footer. Replace it with the active prompt.
+		body := m
+		body.commanding = false
+		lines := strings.Split(body.clipToScreen(body.renderView()), "\n")
+		lines[len(lines)-1] = m.statusView()
+		return m.clipToScreen(strings.Join(lines, "\n"))
+	}
+	return m.renderView()
+}
+
+func (m Model) renderView() string {
+	if m.fleetMain && m.mode == viewMain {
+		return m.allView()
+	}
+	if m.err != nil && m.snap == nil && !m.fleetMain {
 		return errorStyle.Render("dirt: "+m.err.Error()) + "\n"
 	}
 
 	// First-tick splash before any snapshot has landed.
-	if m.snap == nil {
+	if m.snap == nil && !m.fleetMain {
 		return m.splashView()
 	}
 
@@ -48,8 +63,6 @@ func (m Model) View() string {
 		return m.hostsView()
 	case viewColumns:
 		return m.columnsView()
-	case viewAll:
-		return m.allView()
 	}
 
 	parts := []string{
@@ -57,8 +70,10 @@ func (m Model) View() string {
 		m.listView(),
 		m.statusView(),
 	}
-	out := lipgloss.JoinVertical(lipgloss.Left, parts...)
+	return m.clipToScreen(lipgloss.JoinVertical(lipgloss.Left, parts...))
+}
 
+func (m Model) clipToScreen(out string) string {
 	// Hard-clip to terminal dimensions so overlong lines never cause
 	// the terminal to wrap (Bubble Tea can't track those visual wraps,
 	// leading to ghost duplicates on resize). Truncate wide lines first,
@@ -117,7 +132,7 @@ func (m Model) statusView() string {
 	// of available commands so the master need not memorise them.
 	if m.commanding {
 		prompt := keyHint.Render(":") + m.command + lipgloss.NewStyle().Foreground(colAccent).Render("█")
-		hint := commandPaletteHint(m.command)
+		hint := m.commandPaletteHint(m.command)
 		return statusBar.Width(width).Render(" " + prompt + "    " + hint)
 	}
 
@@ -170,8 +185,12 @@ func (m Model) statusView() string {
 	// Typed confirmation for bulk-undefine above the ceiling.
 	if m.confirmTyping {
 		cursor := lipgloss.NewStyle().Foreground(colAccent).Render("█")
-		prompt := errorStyle.Render(fmt.Sprintf(" ⚠ type “%s” to confirm (add “ delete” to also remove storage): ",
-			m.confirmTypingExpect)) +
+		scope := ""
+		if m.fleetConfirm != nil {
+			scope = m.confirmName + " · "
+		}
+		prompt := errorStyle.Render(fmt.Sprintf(" ⚠ %stype “%s” to confirm (add “ delete” to also remove storage): ",
+			scope, m.confirmTypingExpect)) +
 			m.confirmTypingInput + cursor
 		return statusBar.Width(width).Render(prompt)
 	}
@@ -179,7 +198,7 @@ func (m Model) statusView() string {
 	// Confirm dialog takes precedence after filter.
 	if m.confirming {
 		target := m.confirmName
-		if m.confirmBulk {
+		if m.confirmBulk && m.fleetConfirm == nil {
 			target = fmt.Sprintf("%d VMs", len(m.confirmTargets))
 			if h := m.marksHiddenByFilter(); h > 0 {
 				target = fmt.Sprintf("%d VMs (%d hidden by filter)", len(m.confirmTargets), h)
@@ -208,7 +227,11 @@ func (m Model) statusView() string {
 		return statusBar.Width(width).Render(withMarkIndicator(" "+seg, m, width))
 	}
 
-	return statusBar.Width(width).Render(withMarkIndicator(" "+m.shortHelp(), m, width))
+	hints := " " + m.shortHelp()
+	if m.fleetMain && m.filter != "" {
+		hints = " " + headerLabel.Render("/"+m.filter+" ") + hints
+	}
+	return statusBar.Width(width).Render(withMarkIndicator(hints, m, width))
 }
 
 // withMarkIndicator pins a vim-style tag to the right edge of the
@@ -294,11 +317,12 @@ func buildThemeArgs() []paletteArg {
 // aliases (vms, snapshot, quit, …) are handled by execCommand itself.
 var paletteCommands = []paletteCommand{
 	{"vm", "VM list", nil},
-	{"all", "aggregated VM list across all hosts", nil},
+	{"all", "VMs on all configured hosts", nil},
+	{"fleet", "VMs on marked hosts (all if unmarked)", nil},
 	{"snap", "snapshots", nil},
 	{"net", "networks", nil},
 	{"pool", "pools", nil},
-	{"host", "hosts", nil},
+	{"host", "choose a host", nil},
 	{"perf", "graphs", nil},
 	{"jobs", "background jobs", nil},
 	{"columns", "show / hide table columns", []paletteArg{
@@ -326,21 +350,38 @@ var paletteCommands = []paletteCommand{
 	{"q", "quit", nil},
 }
 
+func (m Model) paletteArgs(command string) []paletteArg {
+	if command == "host" {
+		args := make([]paletteArg, 0, len(m.hosts))
+		for _, host := range m.hosts {
+			args = append(args, paletteArg{name: host.Name})
+		}
+		return args
+	}
+	for _, c := range paletteCommands {
+		if c.name == command {
+			return c.args
+		}
+	}
+	return nil
+}
+
 // commandPaletteHint renders the dynamic menu shown next to the `:`
 // prompt. Without a space it lists matching command names; once the
 // master has typed `<name> ` it switches to that command's sub-arg
 // menu (theme names, sort columns, mark subcommands). Unknown-
 // command or no-match branches still show something so discovery
 // never dead-ends.
-func commandPaletteHint(prefix string) string {
+func (m Model) commandPaletteHint(prefix string) string {
 	// Sub-arg mode: `<name>` (possibly partial sub-arg) with a space.
 	if idx := strings.Index(prefix, " "); idx >= 0 {
 		base := prefix[:idx]
 		sub := strings.TrimLeft(prefix[idx+1:], " ")
-		for _, c := range paletteCommands {
-			if c.name == base && len(c.args) > 0 {
-				return renderArgHints(base, sub, c.args)
-			}
+		if args := m.paletteArgs(base); len(args) > 0 {
+			return renderArgHints(base, sub, args)
+		}
+		if base == "host" {
+			return headerLabel.Render("no configured hosts")
 		}
 		// The command has no sub-args — fall through to the "no
 		// match" styling so the master sees the full palette again.
@@ -432,14 +473,18 @@ func (m Model) shortHelp() string {
 		hint("x", " xml"),
 		hint("U", " undefine"),
 		hint("space", " mark"),
+	}
+	if m.fleetMain {
+		hints = append(hints, hint("F5", " refresh"))
+	}
+	hints = append(hints,
 		hint(":", " cmd"),
 		hint("/", " filter"),
 		hint("?", " help"),
 		hint("q", " quit"),
-	}
+	)
 	return strings.Join(hints, statusBar.Render("  "))
 }
-
 
 // detailView shows the live XML of the selected domain (scrollable, searchable).
 func (m Model) detailView() string {
@@ -521,7 +566,7 @@ func (m Model) detailView() string {
 	pane := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(colBorder).
-		Width(width - 2).
+		Width(width-2).
 		Padding(0, 1).
 		Render(lipgloss.JoinVertical(lipgloss.Left, titleRow, "", body, prompt))
 

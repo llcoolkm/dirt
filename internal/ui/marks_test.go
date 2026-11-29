@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/llcoolkm/dirt/internal/lv"
@@ -133,5 +134,50 @@ func TestMarksHiddenByFilterCounts(t *testing.T) {
 	m.filter = ""
 	if got := m.marksHiddenByFilter(); got != 0 {
 		t.Errorf("hidden=0 with no filter, got %d", got)
+	}
+}
+
+func TestFleetVMMarksFollowHostAndUUID(t *testing.T) {
+	m, _, _ := fleetActionFixture() // both hosts have the same VM name and UUID
+	m, _ = m.enterAllView()
+	m.width, m.height = 160, 40
+	m.markAdvance = "none"
+	send := func(key string) {
+		next, _ := m.Update(keyMsg(key))
+		m = next.(Model)
+	}
+	send(" ")
+	rows := m.allRows()
+	if m.markCount() != 1 || m.isMarked(rows[0].markKey()) || !m.isMarked(rows[1].markKey()) {
+		t.Fatal("Space should mark just the VM on the selected host")
+	}
+	if view := stripANSI(m.View()); !strings.Contains(view, "✓duplicate") || !strings.Contains(view, "1 marked") {
+		t.Fatalf("VM list did not display a marked row and count:\n%s", view)
+	}
+	m.allSel = 0
+	send("enter")
+	send("esc")
+	if !m.fleetMain || !m.isMarked(rows[1].markKey()) {
+		t.Fatal("viewing VM details lost the fleet mark")
+	}
+	m.filter = "nothing matches"
+	updated, _ := m.Update(allSnapshotMsg{nick: "b", uri: "test:///b", snap: m.allSnapshots["b"]})
+	m = updated.(Model)
+	if m.markCount() != 1 || m.marksHiddenByFilter() != 1 {
+		t.Fatal("filtering lost the VM mark")
+	}
+	m.filter = ""
+	m, _ = m.execCommand("mark all")
+	if m.markCount() != 2 {
+		t.Fatal("mark all conflated two hosts")
+	}
+	updated, _ = m.Update(allSnapshotMsg{nick: "b", uri: "test:///b", snap: &lv.Snapshot{}})
+	m = updated.(Model)
+	if m.markCount() != 1 || !m.isMarked(rows[0].markKey()) {
+		t.Fatal("removing the VM from host b should leave only host a marked")
+	}
+	send("esc")
+	if m.markCount() != 0 {
+		t.Fatal("Escape should clear VM marks")
 	}
 }

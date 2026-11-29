@@ -92,9 +92,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "dirt: %v\n", err)
 		os.Exit(1)
 	}
-	defer client.Close()
 
 	model := ui.New(client).WithConfig(cfg).WithRefreshInterval(refresh)
+	if *uriFlag == "" {
+		model = model.WithAutoFleet()
+	}
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	// Wire the program reference so background goroutines (live
 	// migration progress, snapshot jobs, etc.) can push messages back
@@ -107,6 +109,6 @@ func main() {
 	}
 	// Close any backends opened by the multi-host aggregated view.
 	if fm, ok := final.(ui.Model); ok {
-		fm.CloseAllBackends()
+		fm.Close()
 	}
 }

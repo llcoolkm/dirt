@@ -66,9 +66,9 @@ type connectedMsg struct {
 // connectErrMsg signals that an async host switch failed. The existing
 // m.client is untouched.
 type connectErrMsg struct {
-	uri string
+	uri  string
 	nick string
-	err error
+	err  error
 }
 
 // ──────────────────────────── Commands ──────────────────────────────────────
@@ -252,7 +252,7 @@ func (m Model) hostsView() string {
 // renderHostRow is one row of the host table. The "current" host (the
 // one dirt is actively connected to) is rendered in green to mirror the
 // running state indicator elsewhere. The leading cell doubles as the
-// fleet-mark glyph: ✓ when the host is marked for `:all`, space otherwise.
+// fleet-mark glyph: ✓ when the host is marked for `:fleet`, space otherwise.
 func renderHostRow(h config.Host, p hostProbeStatus, currentURI string, selected, marked bool) string {
 	statusStr, statusStyle := probeDisplay(p, h.URI == currentURI)
 	domainsStr := "—"
@@ -327,7 +327,7 @@ func hostsStatusBar(m Model, width int) string {
 		return statusBar.Width(width).Render(" " + flashStyle.Render(m.flash))
 	}
 	// Count fleet marks for the master-facing summary; 0 marks means
-	// :all opens every host (the natural first-time default).
+	// :fleet opens every host (the natural first-time default).
 	marked := 0
 	for _, on := range m.hostMarks {
 		if on {
@@ -341,15 +341,19 @@ func hostsStatusBar(m Model, width int) string {
 
 	// Compact the status bar for narrow terminals — drop the verbose
 	// action names first, then the less-essential keys, before it wraps.
-	full := " " + key("j/k") + " nav  " + key("Enter") + " connect  " +
-		key("space") + " mark for :all  " +
+	back := " back"
+	if m.hostMarksChanged {
+		back = " apply selection"
+	}
+	full := " " + key("j/k") + " nav  " + key("Enter") + " show VMs  " +
+		key("space") + " mark  " +
 		key("a") + " add  " + key("e") + " edit file  " +
 		key("R") + " re-probe  " + key("D") + " remove  " +
-		key("esc") + " back" + fleetSummary
-	medium := " " + key("j/k") + " nav  " + key("Enter") + " connect  " +
+		key("esc") + back + fleetSummary
+	medium := " " + key("j/k") + " nav  " + key("Enter") + " show VMs  " +
 		key("space") + " mark  " +
-		key("a") + " add  " + key("R") + " re-probe  " + key("esc") + " back" + fleetSummary
-	short := " " + key("Enter") + " connect  " + key("space") + " mark  " + key("esc") + " back"
+		key("a") + " add  " + key("R") + " re-probe  " + key("esc") + back + fleetSummary
+	short := " " + key("Enter") + " show VMs  " + key("space") + " mark  " + key("esc") + back
 	hint := full
 	if width < 80 {
 		hint = short
@@ -375,8 +379,7 @@ func (m Model) handleHostsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = viewHelp
 		return m, nil
 	case "esc", "q":
-		m.mode = viewMain
-		return m, nil
+		return m.returnToVMs()
 	}
 	if navSelect(msg.String(), &m.hostsSel, len(m.hosts)) {
 		return m, nil
@@ -392,6 +395,7 @@ func (m Model) handleHostsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Empty mark set means "every host"; mark-then-unmark to clear
 		// (or just leave the set non-empty with everything ticked).
 		if h, ok := m.currentHostEntry(); ok {
+			m.hostMarksChanged = true
 			if m.hostMarks == nil {
 				m.hostMarks = make(map[string]bool)
 			}
@@ -541,15 +545,35 @@ func (m Model) currentHostEntry() (config.Host, bool) {
 	return sorted[m.hostsSel], true
 }
 
-// connectToHost starts an async connect to uri. If the current client
-// is already on that URI, it flashes a notice and does nothing. The new
-// connection replaces the current one when connectedMsg arrives.
+// returnToVMs applies edits made in the host picker. Simply visiting the
+// picker preserves the existing host scope.
+func (m Model) returnToVMs() (Model, tea.Cmd) {
+	if m.hostMarksChanged {
+		m.allConfigured = false
+		m.filter = ""
+		m.allSel = 0
+		return m.enterAllView()
+	}
+	m.mode = viewMain
+	return m, nil
+}
+
+// Selecting the current connection can show its VM list immediately. A new
+// connection opens the same dashboard when its initial connection succeeds.
 func (m Model) connectToHost(uri, nick string) (Model, tea.Cmd) {
+	m.autoFleet = false
+	m.pendingHostURI = ""
 	if m.client != nil && m.client.URI() == uri {
-		m.flashf("already connected to %s", nick)
+		m.hostMarksChanged = false
+		m.fleetReturnFilter = nil
+		m.fleetMain = false
+		m.mode = viewMain
+		m.filter = ""
+		m.flashf("connected to %s", nick)
 		return m, nil
 	}
 	m.flashf("connecting to %s…", nick)
+	m.pendingHostURI = uri
 	return m, connectCmd(uri, nick)
 }
 
@@ -560,7 +584,11 @@ func (m Model) applyConnected(msg connectedMsg) (Model, tea.Cmd) {
 	if old := m.client; old != nil {
 		old.Close()
 	}
+	m.pendingHostURI = ""
 	m.client = msg.client
+	m.hostMarksChanged = false
+	m.fleetReturnFilter = nil
+	m.fleetMain = false
 
 	// Per-host state: everything derived from the old connection is now
 	// stale and must be cleared. User-level preferences (sort column,
@@ -569,6 +597,8 @@ func (m Model) applyConnected(msg connectedMsg) (Model, tea.Cmd) {
 	m.err = nil
 	m.history = make(map[string]*domHistory)
 	m.swap = make(map[string]lv.SwapInfo)
+	m.guestOS = make(map[string]lv.GuestOSInfo)
+	m.marks = make(map[string]bool)
 	m.guestUptime = make(map[string]lv.GuestUptime)
 	m.host = lv.HostInfo{}
 	m.hostStats = lv.HostStats{}
@@ -582,13 +612,6 @@ func (m Model) applyConnected(msg connectedMsg) (Model, tea.Cmd) {
 
 	m.flashf("✓ connected to %s", msg.nick)
 
-	// Kick off a fresh load cycle on the new client. If we're still in
-	// the hosts view, re-probe so the table's "connected" marker moves.
-	cmds := []tea.Cmd{loadCmd(m.client), loadHostCmd(m.client), loadHostStatsCmd(m.client)}
-	if m.mode == viewHosts {
-		cmds = append(cmds, probeAllHostsCmd(m.hosts))
-	} else {
-		m.mode = viewMain
-	}
-	return m, tea.Batch(cmds...)
+	m.mode = viewMain
+	return m, tea.Batch(loadCmd(m.client), loadHostCmd(m.client), loadHostStatsCmd(m.client))
 }
