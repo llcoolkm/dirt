@@ -331,6 +331,8 @@ func (m Model) fleetDashboardHeader(rows []allRow) string {
 // missing host connections plus an immediate refresh of those
 // already open. The current scope determines which hosts participate.
 func (m Model) enterAllView() (Model, tea.Cmd) {
+	m.pendingHostURI = ""
+	m.hostMarksChanged = false
 	m.mode = viewMain
 	if !m.fleetMain {
 		m.allSel = 0

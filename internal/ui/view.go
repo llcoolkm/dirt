@@ -132,7 +132,7 @@ func (m Model) statusView() string {
 	// of available commands so the master need not memorise them.
 	if m.commanding {
 		prompt := keyHint.Render(":") + m.command + lipgloss.NewStyle().Foreground(colAccent).Render("█")
-		hint := commandPaletteHint(m.command)
+		hint := m.commandPaletteHint(m.command)
 		return statusBar.Width(width).Render(" " + prompt + "    " + hint)
 	}
 
@@ -349,21 +349,38 @@ var paletteCommands = []paletteCommand{
 	{"q", "quit", nil},
 }
 
+func (m Model) paletteArgs(command string) []paletteArg {
+	if command == "host" {
+		args := make([]paletteArg, 0, len(m.hosts))
+		for _, host := range m.hosts {
+			args = append(args, paletteArg{name: host.Name})
+		}
+		return args
+	}
+	for _, c := range paletteCommands {
+		if c.name == command {
+			return c.args
+		}
+	}
+	return nil
+}
+
 // commandPaletteHint renders the dynamic menu shown next to the `:`
 // prompt. Without a space it lists matching command names; once the
 // master has typed `<name> ` it switches to that command's sub-arg
 // menu (theme names, sort columns, mark subcommands). Unknown-
 // command or no-match branches still show something so discovery
 // never dead-ends.
-func commandPaletteHint(prefix string) string {
+func (m Model) commandPaletteHint(prefix string) string {
 	// Sub-arg mode: `<name>` (possibly partial sub-arg) with a space.
 	if idx := strings.Index(prefix, " "); idx >= 0 {
 		base := prefix[:idx]
 		sub := strings.TrimLeft(prefix[idx+1:], " ")
-		for _, c := range paletteCommands {
-			if c.name == base && len(c.args) > 0 {
-				return renderArgHints(base, sub, c.args)
-			}
+		if args := m.paletteArgs(base); len(args) > 0 {
+			return renderArgHints(base, sub, args)
+		}
+		if base == "host" {
+			return headerLabel.Render("no configured hosts")
 		}
 		// The command has no sub-args — fall through to the "no
 		// match" styling so the master sees the full palette again.

@@ -206,7 +206,7 @@ Press `?` inside `dirt` for the full help modal. The essentials:
 | `:snap` | snapshots of selected VM |
 | `:net` | libvirt networks |
 | `:pool` | storage pools (and drill-down into volumes) |
-| `:host` | choose one host and press Enter to show its VMs |
+| `:host [name]` | open the host picker, or enter a configured name directly (e.g. `:host server02`). Tab completes host names. |
 | `:all` | show VMs on every configured host |
 | `:fleet` | show VMs on marked hosts (all configured hosts when unmarked) |
 | `:perf` | performance graphs for selected VM |
@@ -268,6 +268,7 @@ The TYPE column shows whether a lease is `static` (backed by a `<dhcp><host>` re
 |-----|--------|
 | `j` / `k` | navigate hosts |
 | `Enter` | show VMs for the selected host |
+| `Space`, then `Esc` | mark each desired host with Space, then return to see their VMs together. Clearing the last mark shows all configured hosts. |
 | `a` | add a new host — two-step prompt (`name`, then `uri`) |
 | `e` | open the hosts file in `$EDITOR`; reloads on exit |
 | `R` / `F5` | re-probe all hosts |

@@ -127,3 +127,58 @@ func TestHostPickerOpensVMs(t *testing.T) {
 		t.Fatal("selecting another host should open that host's VM list")
 	}
 }
+
+func TestHostMarksApplyWhenLeavingPicker(t *testing.T) {
+	for _, key := range []string{"esc", "q", "tab", "shift+tab", ":vm"} {
+		t.Run(key, func(t *testing.T) {
+			m, _, _ := fleetActionFixture()
+			m.fleetMain = false
+			m.mode = viewHosts
+			send := func(k string) {
+				updated, _ := m.Update(keyMsg(k))
+				m = updated.(Model)
+			}
+			send(" ")
+			send("down")
+			send(" ")
+			if key == ":vm" {
+				for _, k := range []string{":", "v", "m", "enter"} {
+					send(k)
+				}
+			} else {
+				send(key)
+			}
+			if m.mode != viewMain || !m.fleetMain || m.hostMarksChanged || len(m.allRows()) != 2 {
+				t.Fatal("returning from picker did not display both marked hosts")
+			}
+			// Editing the picker also replaces an explicit all-host scope.
+			m, _ = m.execCommand("all")
+			m, _ = m.execCommand("host")
+			send(" ")
+			send("esc")
+			rows := m.allRows()
+			if m.allConfigured || len(rows) != 1 || rows[0].host != "b" {
+				t.Fatal("unmarked host remained visible")
+			}
+			m, _ = m.execCommand("host")
+			send("down")
+			send(" ")
+			send("esc")
+			if len(m.fleetHosts()) != 2 || m.allOpening["a"] == "" {
+				t.Fatal("clearing the final mark should reconnect all hosts")
+			}
+		})
+	}
+}
+
+func TestHostEnterOverridesEditedMarks(t *testing.T) {
+	m, a, _ := fleetActionFixture()
+	m.mode = viewHosts
+	for _, key := range []string{" ", "enter"} {
+		updated, _ := m.Update(keyMsg(key))
+		m = updated.(Model)
+	}
+	if m.mode != viewMain || m.fleetMain || m.hostMarksChanged || m.client != a || !m.hostMarks["a"] {
+		t.Fatal("Enter should open just the selected host and retain marks for :fleet")
+	}
+}

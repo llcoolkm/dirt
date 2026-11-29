@@ -104,7 +104,7 @@ func (m Model) helpPage() (lines []string, pageSize, offset int) {
 				{":snap", "snapshots of selected VM"},
 				{":net", "libvirt networks"},
 				{":pool", "storage pools"},
-				{":host", "choose a host to show its VMs"},
+				{":host [name]", "open the picker or show VMs on a named host"},
 				{":all", "show VMs on all configured hosts"},
 				{":fleet", "show marked hosts (all if unmarked)"},
 				{":perf", "performance graphs"},
@@ -119,6 +119,7 @@ func (m Model) helpPage() (lines []string, pageSize, offset int) {
 			rows: []helpRow{
 				{"j / k", "navigate hosts"},
 				{"Enter", "show VMs on the selected host"},
+				{"Space, then Esc", "mark hosts and show their VMs together"},
 				{"a", "add host (two-step prompt)"},
 				{"e", "edit hosts file in $EDITOR"},
 				{"R / F5", "re-probe all hosts"},

@@ -341,15 +341,19 @@ func hostsStatusBar(m Model, width int) string {
 
 	// Compact the status bar for narrow terminals — drop the verbose
 	// action names first, then the less-essential keys, before it wraps.
+	back := " back"
+	if m.hostMarksChanged {
+		back = " apply selection"
+	}
 	full := " " + key("j/k") + " nav  " + key("Enter") + " show VMs  " +
-		key("space") + " mark for :fleet  " +
+		key("space") + " mark  " +
 		key("a") + " add  " + key("e") + " edit file  " +
 		key("R") + " re-probe  " + key("D") + " remove  " +
-		key("esc") + " back" + fleetSummary
+		key("esc") + back + fleetSummary
 	medium := " " + key("j/k") + " nav  " + key("Enter") + " show VMs  " +
 		key("space") + " mark  " +
-		key("a") + " add  " + key("R") + " re-probe  " + key("esc") + " back" + fleetSummary
-	short := " " + key("Enter") + " show VMs  " + key("space") + " mark  " + key("esc") + " back"
+		key("a") + " add  " + key("R") + " re-probe  " + key("esc") + back + fleetSummary
+	short := " " + key("Enter") + " show VMs  " + key("space") + " mark  " + key("esc") + back
 	hint := full
 	if width < 80 {
 		hint = short
@@ -375,8 +379,7 @@ func (m Model) handleHostsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = viewHelp
 		return m, nil
 	case "esc", "q":
-		m.mode = viewMain
-		return m, nil
+		return m.returnToVMs()
 	}
 	if navSelect(msg.String(), &m.hostsSel, len(m.hosts)) {
 		return m, nil
@@ -392,6 +395,7 @@ func (m Model) handleHostsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Empty mark set means "every host"; mark-then-unmark to clear
 		// (or just leave the set non-empty with everything ticked).
 		if h, ok := m.currentHostEntry(); ok {
+			m.hostMarksChanged = true
 			if m.hostMarks == nil {
 				m.hostMarks = make(map[string]bool)
 			}
@@ -541,11 +545,26 @@ func (m Model) currentHostEntry() (config.Host, bool) {
 	return sorted[m.hostsSel], true
 }
 
+// returnToVMs applies edits made in the host picker. Simply visiting the
+// picker preserves the existing host scope.
+func (m Model) returnToVMs() (Model, tea.Cmd) {
+	if m.hostMarksChanged {
+		m.allConfigured = false
+		m.filter = ""
+		m.allSel = 0
+		return m.enterAllView()
+	}
+	m.mode = viewMain
+	return m, nil
+}
+
 // Selecting the current connection can show its VM list immediately. A new
 // connection opens the same dashboard when its initial connection succeeds.
 func (m Model) connectToHost(uri, nick string) (Model, tea.Cmd) {
 	m.autoFleet = false
+	m.pendingHostURI = ""
 	if m.client != nil && m.client.URI() == uri {
+		m.hostMarksChanged = false
 		m.fleetReturnFilter = nil
 		m.fleetMain = false
 		m.mode = viewMain
@@ -554,6 +573,7 @@ func (m Model) connectToHost(uri, nick string) (Model, tea.Cmd) {
 		return m, nil
 	}
 	m.flashf("connecting to %s…", nick)
+	m.pendingHostURI = uri
 	return m, connectCmd(uri, nick)
 }
 
@@ -564,7 +584,9 @@ func (m Model) applyConnected(msg connectedMsg) (Model, tea.Cmd) {
 	if old := m.client; old != nil {
 		old.Close()
 	}
+	m.pendingHostURI = ""
 	m.client = msg.client
+	m.hostMarksChanged = false
 	m.fleetReturnFilter = nil
 	m.fleetMain = false
 

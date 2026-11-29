@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/llcoolkm/dirt/internal/backend"
@@ -202,17 +203,19 @@ type Model struct {
 	volumesSortDesc bool
 
 	// Hosts view state — the multi-host list and async probe results.
-	hosts         []config.Host
-	hostsSel      int
-	hostsErr      error
-	hostsProbe    map[string]hostProbeStatus
-	hostsSortIdx  int
-	hostsSortDesc bool
+	hosts          []config.Host
+	hostsSel       int
+	hostsErr       error
+	hostsProbe     map[string]hostProbeStatus
+	pendingHostURI string
+	hostsSortIdx   int
+	hostsSortDesc  bool
 	// hostMarks is the set of hosts (by nick) the master has chosen
 	// for the `:fleet` view. Empty = all hosts (the natural default
 	// for first-time users). SPACE in :host toggles a nick; persisted
 	// via state.yaml fleet_hosts on :save.
-	hostMarks map[string]bool
+	hostMarks        map[string]bool
+	hostMarksChanged bool // apply picker edits on return to the dashboard
 
 	// Fleet scope uses the main dashboard and a separate connection per host.
 	autoFleet         bool // check the host list once on startup
@@ -1022,11 +1025,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case connectedMsg:
+		if m.pendingHostURI != msg.uri {
+			msg.client.Close()
+			return m, nil
+		}
 		var cmd tea.Cmd
 		m, cmd = m.applyConnected(msg)
 		return m, cmd
 
 	case connectErrMsg:
+		if m.pendingHostURI != msg.uri {
+			return m, nil
+		}
+		m.pendingHostURI = ""
 		m.flashf("✗ connect %s: %v", msg.nick, msg.err)
 		return m, nil
 
@@ -2796,7 +2807,7 @@ func (m Model) handleCommandKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.command = ""
 		return m, nil
 	case "tab":
-		m.command = completePaletteInput(m.command)
+		m.command = m.completePaletteInput(m.command)
 		return m, nil
 	case "enter":
 		cmd := strings.TrimSpace(m.command)
@@ -2807,8 +2818,13 @@ func (m Model) handleCommandKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.command = runeBackspace(m.command)
 		return m, nil
 	default:
-		if len(msg.String()) == 1 {
-			m.command += msg.String()
+		if msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace {
+			m.command += strings.Map(func(r rune) rune {
+				if unicode.IsControl(r) {
+					return -1
+				}
+				return r
+			}, string(msg.Runes))
 		}
 		return m, nil
 	}
@@ -2839,7 +2855,7 @@ func uniquePrefixMatch(prefix string) (string, bool) {
 // extends the typed text to the longest unambiguous prefix — either
 // the command name at the top level, or a sub-arg once the master has
 // added a space. Unknown input is returned unchanged.
-func completePaletteInput(input string) string {
+func (m Model) completePaletteInput(input string) string {
 	if idx := strings.Index(input, " "); idx >= 0 {
 		base := input[:idx]
 		// Preserve whatever spacing the master typed between the
@@ -2847,17 +2863,13 @@ func completePaletteInput(input string) string {
 		rest := input[idx:]
 		lead := rest[:len(rest)-len(strings.TrimLeft(rest, " "))]
 		sub := strings.TrimLeft(rest, " ")
-		for _, c := range paletteCommands {
-			if c.name == base && len(c.args) > 0 {
-				names := make([]string, len(c.args))
-				for i, a := range c.args {
-					names[i] = a.name
-				}
-				if extended, ok := extendPrefix(sub, names); ok {
-					return base + lead + extended
-				}
-				return input
-			}
+		args := m.paletteArgs(base)
+		names := make([]string, len(args))
+		for i, arg := range args {
+			names[i] = arg.name
+		}
+		if extended, ok := extendPrefix(sub, names); ok {
+			return base + lead + extended
 		}
 		return input
 	}
@@ -3135,8 +3147,7 @@ func (m Model) execCommand(cmd string) (Model, tea.Cmd) {
 		m.mode = viewHelp
 		return m, nil
 	case "vm":
-		m.mode = viewMain
-		return m, nil
+		return m.returnToVMs()
 	case "all", "fleet":
 		m.allConfigured = cmd == "all"
 		return m.enterAllView()
@@ -3220,6 +3231,16 @@ func (m Model) execCommand(cmd string) (Model, tea.Cmd) {
 			return m, actionCmd(m.client, "resume", d.Name, m.client.Resume)
 		}
 		m.flashf("no paused VM to resume")
+		return m, nil
+	}
+	if name, ok := strings.CutPrefix(cmd, "host "); ok {
+		name = strings.TrimSpace(name)
+		for _, host := range m.hosts {
+			if host.Name == name {
+				return m.connectToHost(host.URI, host.Name)
+			}
+		}
+		m.flashf("unknown host %q — use :host to list configured hosts", name)
 		return m, nil
 	}
 	// Sort commands take the column id (and optional direction) as args.
@@ -3925,6 +3946,9 @@ func (m Model) cycleMode() (tea.Model, tea.Cmd) {
 	case viewMain:
 		next = viewHosts
 	case viewHosts:
+		if m.hostMarksChanged {
+			return m.returnToVMs()
+		}
 		next = viewNetworks
 	case viewNetworks:
 		next = viewPools
@@ -3988,8 +4012,7 @@ func (m Model) enterView(next viewMode) (tea.Model, tea.Cmd) {
 	}
 	switch next {
 	case viewMain:
-		m.mode = viewMain
-		return m, nil
+		return m.returnToVMs()
 	case viewHosts:
 		m.mode = viewHosts
 		if m.hostsSel >= len(m.hosts) {
