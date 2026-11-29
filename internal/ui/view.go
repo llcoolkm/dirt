@@ -223,14 +223,14 @@ func (m Model) statusView() string {
 		return statusBar.Width(width).Render(withMarkIndicator(" "+seg, m, width))
 	}
 
-	if m.fleetMain {
-		hints := key("Enter") + " info  " + key(":") + " cmd  " + key("s/S") + " start/stop  " + key("R") + " reboot  " + key("p") + " pause/resume  " + key("F5") + " refresh  " + key("?") + " help  " + key("q") + " quit"
-		if m.filter != "" {
-			hints = headerLabel.Render("/"+m.filter+"  ") + hints
-		}
-		return statusBar.Render(ansi.Truncate(" "+hints, width, ""))
+	hints := " " + m.shortHelp()
+	if m.fleetMain && m.filter != "" {
+		hints = " " + headerLabel.Render("/"+m.filter+" ") + hints
 	}
-	return statusBar.Width(width).Render(withMarkIndicator(" "+m.shortHelp(), m, width))
+	if !m.fleetMain {
+		hints = withMarkIndicator(hints, m, width)
+	}
+	return statusBar.Width(width).Render(hints)
 }
 
 // withMarkIndicator pins a vim-style tag to the right edge of the
@@ -471,12 +471,18 @@ func (m Model) shortHelp() string {
 		hint("Enter", " info"),
 		hint("x", " xml"),
 		hint("U", " undefine"),
-		hint("space", " mark"),
+	}
+	if m.fleetMain {
+		hints = append(hints, hint("F5", " refresh"))
+	} else {
+		hints = append(hints, hint("space", " mark"))
+	}
+	hints = append(hints,
 		hint(":", " cmd"),
 		hint("/", " filter"),
 		hint("?", " help"),
 		hint("q", " quit"),
-	}
+	)
 	return strings.Join(hints, statusBar.Render("  "))
 }
 
