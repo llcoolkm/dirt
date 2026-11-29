@@ -26,9 +26,9 @@ type State struct {
 	MarkAdvance string          `yaml:"mark_advance,omitempty"`
 	Columns     map[string]bool `yaml:"columns,omitempty"`
 
-	// FleetHosts is the set of host nicks the master picked for `:all`.
+	// FleetHosts is the set of host nicks the master picked for `:fleet`.
 	// Empty / nil means "every host in hosts.yaml" — the default for
-	// first-time users so :all stays useful before any marking happens.
+	// first-time users so :fleet stays useful before any marking happens.
 	FleetHosts []string `yaml:"fleet_hosts,omitempty"`
 }
 

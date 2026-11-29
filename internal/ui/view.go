@@ -12,12 +12,27 @@ import (
 // View is the root render — composes header, list, and status bar,
 // or shows the detail / help / splash overlays as appropriate.
 func (m Model) View() string {
-	if m.err != nil && m.snap == nil {
+	if m.mode != viewMain && m.commanding {
+		// Subviews have their own footer. Replace it with the active prompt.
+		body := m
+		body.commanding = false
+		lines := strings.Split(body.clipToScreen(body.renderView()), "\n")
+		lines[len(lines)-1] = m.statusView()
+		return m.clipToScreen(strings.Join(lines, "\n"))
+	}
+	return m.renderView()
+}
+
+func (m Model) renderView() string {
+	if m.fleetMain && m.mode == viewMain {
+		return m.allView()
+	}
+	if m.err != nil && m.snap == nil && !m.fleetMain {
 		return errorStyle.Render("dirt: "+m.err.Error()) + "\n"
 	}
 
 	// First-tick splash before any snapshot has landed.
-	if m.snap == nil {
+	if m.snap == nil && !m.fleetMain {
 		return m.splashView()
 	}
 
@@ -48,8 +63,6 @@ func (m Model) View() string {
 		return m.hostsView()
 	case viewColumns:
 		return m.columnsView()
-	case viewAll:
-		return m.allView()
 	}
 
 	parts := []string{
@@ -57,8 +70,10 @@ func (m Model) View() string {
 		m.listView(),
 		m.statusView(),
 	}
-	out := lipgloss.JoinVertical(lipgloss.Left, parts...)
+	return m.clipToScreen(lipgloss.JoinVertical(lipgloss.Left, parts...))
+}
 
+func (m Model) clipToScreen(out string) string {
 	// Hard-clip to terminal dimensions so overlong lines never cause
 	// the terminal to wrap (Bubble Tea can't track those visual wraps,
 	// leading to ghost duplicates on resize). Truncate wide lines first,
@@ -208,6 +223,13 @@ func (m Model) statusView() string {
 		return statusBar.Width(width).Render(withMarkIndicator(" "+seg, m, width))
 	}
 
+	if m.fleetMain {
+		hints := key("Enter") + " info  " + key(":host") + " select host  " + key("s/S") + " start/stop  " + key("R") + " reboot  " + key("p") + " pause/resume  " + key("F5") + " refresh  " + key("?") + " help  " + key("q") + " quit"
+		if m.filter != "" {
+			hints = headerLabel.Render("/"+m.filter+"  ") + hints
+		}
+		return statusBar.Render(ansi.Truncate(" "+hints, width, ""))
+	}
 	return statusBar.Width(width).Render(withMarkIndicator(" "+m.shortHelp(), m, width))
 }
 
@@ -294,11 +316,12 @@ func buildThemeArgs() []paletteArg {
 // aliases (vms, snapshot, quit, …) are handled by execCommand itself.
 var paletteCommands = []paletteCommand{
 	{"vm", "VM list", nil},
-	{"all", "aggregated VM list across all hosts", nil},
+	{"all", "VMs on all configured hosts", nil},
+	{"fleet", "VMs on marked hosts (all if unmarked)", nil},
 	{"snap", "snapshots", nil},
 	{"net", "networks", nil},
 	{"pool", "pools", nil},
-	{"host", "hosts", nil},
+	{"host", "choose a host", nil},
 	{"perf", "graphs", nil},
 	{"jobs", "background jobs", nil},
 	{"columns", "show / hide table columns", []paletteArg{
@@ -440,7 +463,6 @@ func (m Model) shortHelp() string {
 	return strings.Join(hints, statusBar.Render("  "))
 }
 
-
 // detailView shows the live XML of the selected domain (scrollable, searchable).
 func (m Model) detailView() string {
 	width := m.contentWidth()
@@ -521,7 +543,7 @@ func (m Model) detailView() string {
 	pane := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(colBorder).
-		Width(width - 2).
+		Width(width-2).
 		Padding(0, 1).
 		Render(lipgloss.JoinVertical(lipgloss.Left, titleRow, "", body, prompt))
 

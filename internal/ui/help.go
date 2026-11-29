@@ -3,22 +3,20 @@ package ui
 import (
 	"strings"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
-// helpView renders the full-screen help modal shown when ? is pressed.
-func (m Model) helpView() string {
+// helpPage lays out the body at the current width before counting scrollable
+// lines. Wrapped descriptions count as terminal rows, too.
+func (m Model) helpPage() (lines []string, pageSize, offset int) {
 	width := m.contentWidth()
 	height := m.height
-	if height == 0 {
+	if height <= 0 {
 		height = 24
 	}
-
-	title := headerTitle.Render("dirt — help")
-	subtitle := headerLabel.Render("press ") + keyHint.Render("?") +
-		headerLabel.Render(" or ") + keyHint.Render("esc") + headerLabel.Render(" to dismiss")
-
-	sections := []helpSection{
+	helpSections := []helpSection{
 		{
 			title: "Navigation",
 			rows: []helpRow{
@@ -106,11 +104,12 @@ func (m Model) helpView() string {
 				{":snap", "snapshots of selected VM"},
 				{":net", "libvirt networks"},
 				{":pool", "storage pools"},
-				{":host", "list libvirt endpoints (space marks for :all)"},
-				{":all", "aggregated VM list — marked hosts (or every host if none marked)"},
+				{":host", "choose a host to show its VMs"},
+				{":all", "show VMs on all configured hosts"},
+				{":fleet", "show marked hosts (all if unmarked)"},
 				{":perf", "performance graphs"},
 				{":jobs", "background jobs (migrations, slow snapshots)"},
-				{":vm", "back to VM list"},
+				{":vm", "VM list for the current host selection"},
 				{":help", "this help screen"},
 				{":q", "quit"},
 			},
@@ -119,7 +118,7 @@ func (m Model) helpView() string {
 			title: "Hosts view",
 			rows: []helpRow{
 				{"j / k", "navigate hosts"},
-				{"Enter", "connect to selected host"},
+				{"Enter", "show VMs on the selected host"},
 				{"a", "add host (two-step prompt)"},
 				{"e", "edit hosts file in $EDITOR"},
 				{"R / F5", "re-probe all hosts"},
@@ -224,35 +223,50 @@ func (m Model) helpView() string {
 		},
 	}
 
-	// Render all sections in two columns to use horizontal space.
-	col1Sections := sections[:len(sections)/2+len(sections)%2]
-	col2Sections := sections[len(sections)/2+len(sections)%2:]
+	if width >= 120 {
+		split := (len(helpSections) + 1) / 2
+		colWidth := (width - 2) / 2
+		left := lipgloss.NewStyle().Width(colWidth).Render(ansi.Wrap(renderHelpColumn(helpSections[:split]), colWidth, ""))
+		right := ansi.Wrap(renderHelpColumn(helpSections[split:]), colWidth, "")
+		lines = strings.Split(lipgloss.JoinHorizontal(lipgloss.Top, left, "  ", right), "\n")
+	} else {
+		lines = strings.Split(ansi.Wrap(renderHelpColumn(helpSections), width, ""), "\n")
+	}
+	pageSize = min(height-1, len(lines))
+	offset = min(m.helpScroll, len(lines)-pageSize)
+	return
+}
 
-	col1 := renderHelpColumn(col1Sections)
-	col2 := renderHelpColumn(col2Sections)
+func (m Model) helpView() string {
+	lines, pageSize, offset := m.helpPage()
+	header := headerTitle.Render("dirt — help") + headerLabel.Render("   Esc close   ↑/↓ scroll   PgUp/PgDn page")
+	header = ansi.Truncate(header, m.contentWidth(), "")
+	return strings.Join(append([]string{header}, lines[offset:offset+pageSize]...), "\n")
+}
 
-	colW := (width - 6) / 2
-	col1Box := lipgloss.NewStyle().Width(colW).Render(col1)
-	col2Box := lipgloss.NewStyle().Width(colW).Render(col2)
-
-	body := lipgloss.JoinHorizontal(lipgloss.Top, col1Box, col2Box)
-
-	footer := headerLabel.Render("dirt — a terminal UI for libvirt")
-
-	pane := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(colBorder).
-		Width(width - 2).
-		Padding(1, 2).
-		Render(lipgloss.JoinVertical(lipgloss.Left,
-			title+"   "+subtitle,
-			"",
-			body,
-			"",
-			footer,
-		))
-
-	return pane
+func (m Model) handleHelpKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if key := msg.String(); key == "?" || key == "esc" || key == "q" {
+		m.mode = m.prevMode
+		m.prevMode = viewMain
+		return m, nil
+	}
+	lines, pageSize, offset := m.helpPage()
+	switch msg.String() {
+	case "j", "down":
+		offset++
+	case "k", "up":
+		offset--
+	case "pgdown", "ctrl+d":
+		offset += pageSize
+	case "pgup", "ctrl+u":
+		offset -= pageSize
+	case "g", "home":
+		offset = 0
+	case "G", "end":
+		offset = len(lines)
+	}
+	m.helpScroll = max(0, min(offset, len(lines)-pageSize))
+	return m, nil
 }
 
 type helpSection struct {
@@ -281,5 +295,5 @@ func renderHelpColumn(sections []helpSection) string {
 			b.WriteString("\n")
 		}
 	}
-	return b.String()
+	return strings.TrimSuffix(b.String(), "\n")
 }

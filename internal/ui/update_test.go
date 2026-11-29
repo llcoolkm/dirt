@@ -1,8 +1,12 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/llcoolkm/dirt/internal/config"
 	"github.com/llcoolkm/dirt/internal/lv"
 )
 
@@ -45,6 +49,46 @@ func TestUpdateRoutesHelpToggle(t *testing.T) {
 	m = model.(Model)
 	if m.mode == viewHelp {
 		t.Error("? should toggle out of help on second press")
+	}
+}
+
+func TestHelpFitsTerminalAndScrolls(t *testing.T) {
+	m := updateFixture()
+	m.mode = viewHosts
+	send := func(msg tea.Msg) {
+		model, _ := m.Update(msg)
+		m = model.(Model)
+	}
+	send(keyMsg("?"))
+	for _, size := range []tea.WindowSizeMsg{{Width: 160, Height: 32}, {Width: 80, Height: 24}, {Width: 30, Height: 8}} {
+		send(size)
+		view := m.View()
+		if lipgloss.Height(view) > size.Height || lipgloss.Width(view) > size.Width {
+			t.Fatalf("help exceeds %dx%d terminal", size.Width, size.Height)
+		}
+		if !strings.HasPrefix(view, "dirt — help") || !strings.Contains(view, "Navigation") {
+			t.Fatal("opening help must show title and first section")
+		}
+	}
+	send(tea.KeyMsg{Type: tea.KeyPgDown})
+	if m.helpScroll != m.height-1 {
+		t.Fatalf("page down scrolled %d lines", m.helpScroll)
+	}
+	send(tea.MouseMsg{Button: tea.MouseButtonWheelUp})
+	if m.helpScroll != m.height-2 {
+		t.Fatalf("wheel up left offset %d", m.helpScroll)
+	}
+	send(keyMsg("G"))
+	if !strings.Contains(m.View(), "quit dirt") {
+		t.Fatal("last binding should be reachable")
+	}
+	send(keyMsg("esc"))
+	if m.mode != viewHosts {
+		t.Fatal("help should dismiss to the originating view")
+	}
+	send(keyMsg("?"))
+	if !strings.Contains(m.View(), "Navigation") {
+		t.Fatal("reopening help should reset the scroll position")
 	}
 }
 
@@ -156,4 +200,62 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestFleetStartupUsesConfiguredHostsOnce(t *testing.T) {
+	hosts := hostsLoadedMsg{list: []config.Host{
+		{Name: "server01", URI: "test:///one"},
+		{Name: "server02", URI: "test:///two"},
+	}}
+	for _, tc := range []struct {
+		name      string
+		auto      bool
+		count     int
+		wantFleet bool
+	}{
+		{"default multiple hosts", true, 2, true},
+		{"default single host", true, 1, false},
+		{"explicit URI", false, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New(nil)
+			if tc.auto {
+				m = m.WithAutoFleet()
+			}
+			loaded := hosts
+			loaded.list = loaded.list[:tc.count]
+			model, _ := m.Update(loaded)
+			m = model.(Model)
+			if m.fleetMain != tc.wantFleet || m.mode != viewMain || m.autoFleet {
+				t.Fatalf("unexpected startup scope fleet=%t, mode=%v, auto=%t", m.fleetMain, m.mode, m.autoFleet)
+			}
+			if tc.wantFleet {
+				if len(m.allOpening) != 2 {
+					t.Fatalf("expected both connections, got %v", m.allOpening)
+				}
+				m.client = &fleetActionBackend{uri: loaded.list[0].URI}
+				m, _ = m.connectToHost(loaded.list[0].URI, loaded.list[0].Name)
+				model, _ = m.Update(loaded)
+				if model.(Model).fleetMain {
+					t.Fatal("reloading hosts overrode explicit single-host scope")
+				}
+			}
+		})
+	}
+}
+
+func TestAllAndFleetKeepSeparateHostSelections(t *testing.T) {
+	m := New(nil)
+	m.hosts = []config.Host{{Name: "one", URI: "test:///one"}, {Name: "two", URI: "test:///two"}}
+	m.hostMarks["two"] = true
+	for _, cmd := range []string{"fleet", "all", "vm", "fleet"} {
+		m, _ = m.execCommand(cmd)
+		want := 2
+		if cmd == "fleet" {
+			want = 1
+		}
+		if !m.fleetMain || len(m.fleetHosts()) != want || len(m.allOpening) != want || !m.hostMarks["two"] {
+			t.Fatalf(":%s lost host selection: hosts=%v, pending=%v, marks=%v", cmd, m.fleetHosts(), m.allOpening, m.hostMarks)
+		}
+	}
 }

@@ -44,7 +44,6 @@ const (
 	viewJobs                      // active + recent background jobs
 	viewMigrate                   // destination picker for live migration
 	viewColumns                   // picker for which VM-list columns are shown
-	viewAll                       // aggregated multi-host VM list (`:all`)
 )
 
 // swapTTL is how long a fetched SwapInfo is considered fresh enough to skip
@@ -76,7 +75,8 @@ type Model struct {
 
 	// prevMode remembers the view we were in before opening the help modal,
 	// so dismissing help returns the user to where they came from.
-	prevMode viewMode
+	prevMode   viewMode
+	helpScroll int
 
 	snap *lv.Snapshot
 	err  error
@@ -144,14 +144,14 @@ type Model struct {
 	filter    string
 
 	// Detail view state.
-	detailFor       string   // domain name we're showing detail for
+	detailFor       string // domain name we're showing detail for
 	detailXML       string
 	detailLines     []string // cached line-split of detailXML
 	detailScroll    int
-	detailSearch    string   // active search query (empty = none)
-	detailSearching bool     // currently typing into the / prompt
-	detailMatches   []int    // line indices matching detailSearch
-	detailMatchIdx  int      // index into detailMatches for current cursor
+	detailSearch    string // active search query (empty = none)
+	detailSearching bool   // currently typing into the / prompt
+	detailMatches   []int  // line indices matching detailSearch
+	detailMatchIdx  int    // index into detailMatches for current cursor
 
 	// Info view state (structured per-VM panel, Enter target).
 	infoFor    string
@@ -177,7 +177,7 @@ type Model struct {
 	bridgeRates      map[string]bridgeRate // keyed by bridge name
 	networksSel      int
 	networksErr      error
-	networksSortIdx  int  // index into the networks header columns
+	networksSortIdx  int // index into the networks header columns
 	networksSortDesc bool
 
 	// DHCP leases view state (drill-down from networks).
@@ -209,20 +209,23 @@ type Model struct {
 	hostsSortIdx  int
 	hostsSortDesc bool
 	// hostMarks is the set of hosts (by nick) the master has chosen
-	// for the `:all` fleet view. Empty = all hosts (the natural default
+	// for the `:fleet` view. Empty = all hosts (the natural default
 	// for first-time users). SPACE in :host toggles a nick; persisted
 	// via state.yaml fleet_hosts on :save.
 	hostMarks map[string]bool
 
-	// Multi-host aggregated view (`:all`). Backends opened lazily on
-	// first entry and reused thereafter. Snapshots refresh on every
-	// tick while viewAll is active.
-	allBackends  map[string]backend.Backend
-	allSnapshots map[string]*lv.Snapshot
-	allErrs      map[string]error
-	allSel       int
-	allSortIdx   int
-	allSortDesc  bool
+	// Fleet scope uses the main dashboard and a separate connection per host.
+	autoFleet         bool // check the host list once on startup
+	fleetMain         bool
+	allConfigured     bool              // :all includes hosts outside the saved fleet marks
+	allOpening        map[string]string // pending nickname -> requested URI
+	allHistory        map[string]map[string]*domHistory
+	allBackends       map[string]backend.Backend
+	allSnapshots      map[string]*lv.Snapshot
+	allErrs           map[string]error
+	fleetReturnFilter *string // fleet filter to restore after visiting a row's subview
+	fleetConfirm      tea.Cmd // confirmed command captures the displayed host and VM
+	allSel            int
 
 	// Hosts view: two-step text input for the "a" (add host) flow.
 	// Stage 0 = idle, 1 = typing the nickname, 2 = typing the URI.
@@ -235,10 +238,10 @@ type Model struct {
 	command    string // text being typed
 
 	// Confirm dialog (for destructive actions).
-	confirming    bool
-	confirmAction string   // e.g. "destroy"
-	confirmName   string   // single-target mode
-	confirmBulk   bool     // true when confirmTargets holds the set
+	confirming     bool
+	confirmAction  string   // e.g. "destroy"
+	confirmName    string   // single-target mode
+	confirmBulk    bool     // true when confirmTargets holds the set
 	confirmTargets []string // bulk-mode victim list
 
 	// Typed-confirmation state — engaged for irreversible bulk ops
@@ -306,30 +309,33 @@ type Model struct {
 type sortColumn int
 
 const (
-	sortByName sortColumn = iota + 1 // 1
-	sortByState                       // 2
-	sortByIP                          // 3
-	sortByOS                          // 4
-	sortByVCPU                        // 5
-	sortByMem                         // 6
-	sortByMemPct                      // 7
-	sortByCPU                         // 8
-	sortByUptime                      // 9
-	sortByTag                         // 10
-	sortByIORead                      // 11
-	sortByIOWrite                     // 12
-	sortByNetRx                       // 13
-	sortByNetTx                       // 14
-	sortByDiskPct                     // 15
-	sortByAutostart                   // 16
-	sortByPersistent                  // 17
-	sortByArch                        // 18
-	sortByDiskUsed                    // 19
-	sortByDiskFree                    // 20
+	sortByName       sortColumn = iota + 1 // 1
+	sortByState                            // 2
+	sortByIP                               // 3
+	sortByOS                               // 4
+	sortByVCPU                             // 5
+	sortByMem                              // 6
+	sortByMemPct                           // 7
+	sortByCPU                              // 8
+	sortByUptime                           // 9
+	sortByTag                              // 10
+	sortByIORead                           // 11
+	sortByIOWrite                          // 12
+	sortByNetRx                            // 13
+	sortByNetTx                            // 14
+	sortByDiskPct                          // 15
+	sortByAutostart                        // 16
+	sortByPersistent                       // 17
+	sortByArch                             // 18
+	sortByDiskUsed                         // 19
+	sortByDiskFree                         // 20
+	sortByHost
 )
 
 func (s sortColumn) String() string {
 	switch s {
+	case sortByHost:
+		return "host"
 	case sortByName:
 		return "name"
 	case sortByState:
@@ -395,6 +401,12 @@ func New(c backend.Backend) Model {
 	}
 }
 
+// WithAutoFleet opens the main dashboard across configured hosts on startup.
+func (m Model) WithAutoFleet() Model {
+	m.autoFleet = true
+	return m
+}
+
 // WithConfig applies user-level config.yaml preferences to the model:
 // default sort column + direction and column visibility. Refresh
 // interval is applied separately via WithRefreshInterval so the CLI
@@ -416,7 +428,6 @@ func (m Model) WithConfig(cfg config.Config) Model {
 
 // (sort enum values now start at 1, so the zero value of sortColumn is invalid;
 // New always sets it to sortByState above.)
-
 
 // WithRefreshInterval returns a copy of the model with the snapshot tick rate
 // set to d. Values below 200ms are clamped to 200ms to protect libvirt.
@@ -700,19 +711,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.ClearScreen
 
 	case tickMsg:
-		cmds := []tea.Cmd{
-			loadCmd(m.client),
-			loadHostStatsCmd(m.client),
-			tickCmd(m.refreshInterval),
+		next := tickCmd(m.refreshInterval)
+		if m.fleetMain {
+			return m, tea.Batch(next, allRefreshCmd(m.allBackends))
 		}
-		// While in the aggregated view, fan out a snapshot to every
-		// open backend so the list stays live.
-		if m.mode == viewAll && len(m.allBackends) > 0 {
-			cmds = append(cmds, allRefreshCmd(m.allBackends))
-		}
-		return m, tea.Batch(cmds...)
+		return m, tea.Batch(next, loadCmd(m.client), loadHostStatsCmd(m.client))
 
 	case allBackendOpenedMsg:
+		if m.allOpening[msg.nick] != msg.uri {
+			if msg.err == nil {
+				msg.client.Close()
+			}
+			return m, nil
+		}
+		delete(m.allOpening, msg.nick)
 		if msg.err != nil {
 			m.allErrs[msg.nick] = msg.err
 			return m, nil
@@ -730,18 +742,38 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case allSnapshotMsg:
+		if c := m.allBackends[msg.nick]; c == nil || c.URI() != msg.uri {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.allErrs[msg.nick] = msg.err
 			// Keep any prior snapshot so the row doesn't blank out
 			// on a single transient error.
 			return m, nil
 		}
+		if prior := m.allSnapshots[msg.nick]; prior != nil && msg.snap.SampledAt.Before(prior.SampledAt) {
+			return m, nil
+		}
 		delete(m.allErrs, msg.nick)
+		before := m.allRows()
 		m.allSnapshots[msg.nick] = msg.snap
+		if m.allHistory[msg.nick] == nil {
+			m.allHistory[msg.nick] = make(map[string]*domHistory)
+		}
+		updateDomainHistory(msg.snap, m.allHistory[msg.nick])
+		rows := m.allRows()
+		if m.allSel >= 0 && m.allSel < len(before) {
+			selected := before[m.allSel]
+			for i, row := range rows {
+				if row.host == selected.host && row.dom.UUID == selected.dom.UUID {
+					m.allSel = i
+					break
+				}
+			}
+		}
 		// Clamp the cursor in case rows shrank.
-		rows := len(m.allRows())
-		if m.allSel >= rows {
-			m.allSel = rows - 1
+		if m.allSel >= len(rows) {
+			m.allSel = len(rows) - 1
 		}
 		if m.allSel < 0 {
 			m.allSel = 0
@@ -772,11 +804,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.err = nil
 		m.snap = msg.snap
-		m.updateHistory()
+		updateDomainHistory(m.snap, m.history)
 		m.pruneMarks()
 		m.boundSelection()
 		if m.mode == viewGraphs {
 			m.rebuildGraphsCache()
+		}
+		if m.fleetMain {
+			return m, nil
 		}
 		// Check for anomalies — flash a warning if any VM is hot.
 		m.checkAnomalies()
@@ -967,6 +1002,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.hostsSel < 0 {
 			m.hostsSel = 0
 		}
+		if m.autoFleet {
+			m.autoFleet = false
+			if msg.err == nil && len(m.hosts) > 1 && m.mode == viewMain && !m.isTextInputting() {
+				return m.enterAllView()
+			}
+		}
 		// Probe immediately so the status column fills in.
 		if msg.err == nil && len(m.hosts) > 0 {
 			return m, probeAllHostsCmd(m.hosts)
@@ -1131,6 +1172,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		ret, cmd := m.handleKey(msg)
 		rm := ret.(Model)
+		if rm.fleetReturnFilter != nil && m.mode != viewMain && rm.mode == viewMain {
+			rm.filter = *rm.fleetReturnFilter
+			rm.fleetReturnFilter = nil
+			rm.fleetMain = true // keep the fleet cursor when refreshing its connections
+			var refresh tea.Cmd
+			rm, refresh = rm.enterAllView()
+			cmd = tea.Batch(cmd, refresh)
+		}
+		if rm.mode == viewHelp && m.mode != viewHelp {
+			rm.helpScroll = 0
+			rm.prevMode = m.mode
+		}
 		if rm.graphsDirty && rm.mode == viewGraphs {
 			rm.rebuildGraphsCache()
 		}
@@ -1144,6 +1197,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // view has its own confirm dialog for revert/delete). The global confirming /
 // filtering / commanding states only apply to the main VM list view.
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.mode != viewMain && m.mode != viewHelp {
+		if m.commanding {
+			return m.handleCommandKey(msg)
+		}
+		if msg.String() == ":" && !m.isTextInputting() && !m.confirming && !m.confirmTyping {
+			m.commanding = true
+			m.command = ""
+			return m, nil
+		}
+	}
+
 	// Tab cycles through the top-level views, but not while a text
 	// input is active (filter, command palette, snapshot name, host
 	// input, detail search). Shift-Tab walks the same ring backwards.
@@ -1157,6 +1221,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.mode {
+	case viewHelp:
+		return m.handleHelpKey(msg)
 	case viewInfo:
 		return m.handleInfoKey(msg)
 	case viewDetail:
@@ -1181,8 +1247,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleHostsKey(msg)
 	case viewColumns:
 		return m.handleColumnsKey(msg)
-	case viewAll:
-		return m.handleAllKey(msg)
+	case viewMain:
+		if m.fleetMain {
+			return m.handleAllKey(msg)
+		}
 	}
 	switch {
 	case m.confirmTyping:
@@ -1203,22 +1271,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// Help modal swallows everything except its own dismiss keys.
-	if m.mode == viewHelp {
-		switch msg.String() {
-		case "?", "esc", "q":
-			// Return to the view we came from. Fall back to viewMain if
-			// somehow we got here without a previous mode set.
-			if m.prevMode != viewHelp && m.prevMode != 0 {
-				m.mode = m.prevMode
-			} else {
-				m.mode = viewMain
-			}
-			m.prevMode = viewMain
-		}
-		return m, nil
-	}
-
 	doms := m.visibleDomains()
 
 	switch msg.String() {
@@ -1626,6 +1678,9 @@ func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleFilterKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.fleetMain {
+		m.allSel = 0
+	}
 	switch msg.String() {
 	case "esc":
 		m.filtering = false
@@ -1951,19 +2006,19 @@ func (m Model) handleTypedConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // ──────────────────────────── Helpers ────────────────────────────────────────
 
-// updateHistory rolls each domain's stats forward by one sample, garbage-collects
+// updateDomainHistory rolls each domain's stats forward by one sample, garbage-collects
 // histories for domains that no longer exist, and resets history for stopped VMs.
-func (m *Model) updateHistory() {
-	if m.snap == nil {
+func updateDomainHistory(snap *lv.Snapshot, history map[string]*domHistory) {
+	if snap == nil {
 		return
 	}
-	seen := make(map[string]bool, len(m.snap.Domains))
-	for _, d := range m.snap.Domains {
+	seen := make(map[string]bool, len(snap.Domains))
+	for _, d := range snap.Domains {
 		seen[d.UUID] = true
-		h, ok := m.history[d.UUID]
+		h, ok := history[d.UUID]
 		if !ok {
 			h = &domHistory{}
-			m.history[d.UUID] = h
+			history[d.UUID] = h
 		}
 		if d.State != lv.StateRunning {
 			h.reset()
@@ -1971,9 +2026,9 @@ func (m *Model) updateHistory() {
 		}
 		h.update(d)
 	}
-	for uuid := range m.history {
+	for uuid := range history {
 		if !seen[uuid] {
-			delete(m.history, uuid)
+			delete(history, uuid)
 		}
 	}
 }
@@ -2044,6 +2099,10 @@ func groupKeyFor(d lv.Domain, field string) string {
 
 // lessDomain implements the active column sort order.
 func (m Model) lessDomain(a, b lv.Domain) bool {
+	return m.lessDomainMetrics(a, b, m.history[a.UUID], m.history[b.UUID], m.guestUptime[a.Name], m.guestUptime[b.Name])
+}
+
+func (m Model) lessDomainMetrics(a, b lv.Domain, ha, hb *domHistory, uptimeA, uptimeB lv.GuestUptime) bool {
 	flip := func(v bool) bool {
 		if m.sortDesc {
 			return !v
@@ -2052,7 +2111,7 @@ func (m Model) lessDomain(a, b lv.Domain) bool {
 	}
 	switch m.sortColumn {
 	case sortByName:
-		return flip(a.Name < b.Name)
+		return a.Name != b.Name && flip(a.Name < b.Name)
 	case sortByState:
 		// State sort: running first, then by enum order, then by name.
 		if a.State != b.State {
@@ -2093,8 +2152,6 @@ func (m Model) lessDomain(a, b lv.Domain) bool {
 		}
 		return a.Name < b.Name
 	case sortByCPU:
-		ha := m.history[a.UUID]
-		hb := m.history[b.UUID]
 		va, vb := 0.0, 0.0
 		if ha != nil {
 			va = ha.currentCPU()
@@ -2108,10 +2165,8 @@ func (m Model) lessDomain(a, b lv.Domain) bool {
 		return a.Name < b.Name
 	case sortByUptime:
 		// Use the most accurate uptime source we have for each side.
-		ha := m.history[a.UUID]
-		hb := m.history[b.UUID]
-		ua, _ := effectiveUptime(a, ha, m.guestUptime[a.Name])
-		ub, _ := effectiveUptime(b, hb, m.guestUptime[b.Name])
+		ua, _ := effectiveUptime(a, ha, uptimeA)
+		ub, _ := effectiveUptime(b, hb, uptimeB)
 		if ua != ub {
 			return flip(ua > ub)
 		}
@@ -2124,8 +2179,6 @@ func (m Model) lessDomain(a, b lv.Domain) bool {
 		}
 		return a.Name < b.Name
 	case sortByIORead:
-		ha := m.history[a.UUID]
-		hb := m.history[b.UUID]
 		va, vb := 0.0, 0.0
 		if ha != nil {
 			va = currentRate(ha.blockRdOps)
@@ -2138,8 +2191,6 @@ func (m Model) lessDomain(a, b lv.Domain) bool {
 		}
 		return a.Name < b.Name
 	case sortByIOWrite:
-		ha := m.history[a.UUID]
-		hb := m.history[b.UUID]
 		va, vb := 0.0, 0.0
 		if ha != nil {
 			va = currentRate(ha.blockWrOps)
@@ -2152,8 +2203,6 @@ func (m Model) lessDomain(a, b lv.Domain) bool {
 		}
 		return a.Name < b.Name
 	case sortByNetRx:
-		ha := m.history[a.UUID]
-		hb := m.history[b.UUID]
 		va, vb := 0.0, 0.0
 		if ha != nil {
 			va = currentRate(ha.netRx)
@@ -2166,8 +2215,6 @@ func (m Model) lessDomain(a, b lv.Domain) bool {
 		}
 		return a.Name < b.Name
 	case sortByNetTx:
-		ha := m.history[a.UUID]
-		hb := m.history[b.UUID]
 		va, vb := 0.0, 0.0
 		if ha != nil {
 			va = currentRate(ha.netTx)
@@ -2406,6 +2453,7 @@ func (m Model) dirOrDown() int {
 //   - "directional" / "" — last cursor motion (default).
 //   - "down"             — always advance down.
 //   - "none"             — pure toggle, cursor stays put.
+//
 // Leaves lastDir untouched so a run of SPACEs keeps travelling.
 func (m Model) doSpace(doms []lv.Domain) (tea.Model, tea.Cmd) {
 	n := m.consumeCount()
@@ -2525,7 +2573,7 @@ func (m Model) execSortCommand(args string) Model {
 	sc := sortColumnFromID(col)
 	// sortColumnFromID falls through to sortByState on unknown ids;
 	// guard against that so a typo doesn't silently resort.
-	if !isSortableID(col) {
+	if !isSortableID(col) && !(col == "host" && m.fleetMain) {
 		m.flashf("unknown sort column: %s", col)
 		return m
 	}
@@ -2559,6 +2607,9 @@ func isSortableID(id string) bool {
 // sortColumnID is the reverse of sortColumnFromID — recovers the
 // canonical id for a sortColumn enum value.
 func sortColumnID(sc sortColumn) string {
+	if sc == sortByHost {
+		return "host"
+	}
 	for _, c := range vmColumns {
 		if c.sort == sc {
 			return c.id
@@ -3047,6 +3098,34 @@ func (m Model) executeDetach() (tea.Model, tea.Cmd) {
 
 // execCommand interprets a `:` command and switches view mode.
 func (m Model) execCommand(cmd string) (Model, tea.Cmd) {
+	if m.fleetMain {
+		switch cmd {
+		case "snap", "perf", "net", "pool":
+			focused, load, ok := m.focusFleetRow()
+			if !ok {
+				return focused, load
+			}
+			next, action := focused.execCommand(cmd)
+			if next.mode != viewMain {
+				filter := m.filter
+				next.fleetReturnFilter = &filter
+			}
+			return next, tea.Batch(load, action)
+		case "resume":
+			if row, client, ok := m.currentAllTarget(); ok && row.dom.State == lv.StatePaused {
+				return m, allActionCmd(row.host, "resume", row.dom.Name, client, client.Resume)
+			}
+			m.flashf("no paused VM selected")
+			return m, nil
+		}
+		if fields := strings.Fields(cmd); len(fields) > 0 {
+			switch fields[0] {
+			case "mark", "unmark", "group", "export":
+				m.flashf("select a host with :host for %s", fields[0])
+				return m, nil
+			}
+		}
+	}
 	switch cmd {
 	case "":
 		return m, nil
@@ -3059,6 +3138,7 @@ func (m Model) execCommand(cmd string) (Model, tea.Cmd) {
 		m.mode = viewMain
 		return m, nil
 	case "all", "fleet":
+		m.allConfigured = cmd == "all"
 		return m.enterAllView()
 	case "snap":
 		d, ok := m.currentDomain()
@@ -3830,7 +3910,7 @@ func (m *Model) applyGuestOS() {
 // text input. Used by Tab mode-cycling so the key does not steal focus
 // mid-word.
 func (m Model) isTextInputting() bool {
-	return m.commanding || m.filtering || m.detailSearching ||
+	return m.fleetConfirm != nil || m.commanding || m.filtering || m.detailSearching ||
 		m.snapshotInput || m.hostInputStage > 0 || m.cloneFrom ||
 		m.volInputStage > 0 || m.attachStage > 0
 }
@@ -3869,6 +3949,9 @@ func (m Model) cycleModeReverse() (tea.Model, tea.Cmd) {
 	next := viewMain
 	switch m.mode {
 	case viewMain:
+		if m.fleetMain {
+			return m.execCommand("snap")
+		}
 		if _, ok := m.currentDomain(); ok {
 			next = viewSnapshots
 		} else {
@@ -3893,6 +3976,16 @@ func (m Model) cycleModeReverse() (tea.Model, tea.Cmd) {
 // bookkeeping (selection reset, initial load command) so the cycle
 // functions only need to decide which view comes next.
 func (m Model) enterView(next viewMode) (tea.Model, tea.Cmd) {
+	if m.fleetMain {
+		switch next {
+		case viewSnapshots:
+			return m.execCommand("snap")
+		case viewNetworks:
+			return m.execCommand("net")
+		case viewPools:
+			return m.execCommand("pool")
+		}
+	}
 	switch next {
 	case viewMain:
 		m.mode = viewMain

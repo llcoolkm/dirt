@@ -28,7 +28,7 @@ type Config struct {
 	// List holds VM-table-specific preferences.
 	List ListConfig `yaml:"list"`
 
-	// FleetHosts is the set of host nicks included in the `:all` view.
+	// FleetHosts is the set of host nicks included in the `:fleet` view.
 	// Empty means "every host in hosts.yaml". Lives in state.yaml; only
 	// ever written through SaveState. Tagged omitempty so a freshly
 	// seeded config.yaml stays clean.

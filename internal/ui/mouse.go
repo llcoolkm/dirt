@@ -35,6 +35,18 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	switch m.mode {
 	case viewMain:
+		if m.fleetMain {
+			headerY := m.allHeaderHeight() + 1
+			if msg.Y == headerY {
+				return m.allHeaderClick(msg.X), nil
+			}
+			start, end := m.allViewport(len(m.allRows()))
+			idx := start + msg.Y - headerY - 1
+			if idx >= start && idx < end {
+				m.allSel = idx
+			}
+			return m, nil
+		}
 		return m.mouseClickMain(msg.X, msg.Y)
 	case viewHosts:
 		if msg.Y == subviewHeaderY {
@@ -68,13 +80,7 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if idx, ok := clickedSubviewRow(msg.Y, len(m.snapshots)); ok {
 			m.snapshotsSel = idx
 		}
-	case viewAll:
-		if msg.Y == subviewHeaderY {
-			return m.allHeaderClick(msg.X), nil
-		}
-		if idx, ok := clickedSubviewRow(msg.Y, len(m.allRows())); ok {
-			m.allSel = idx
-		}
+
 	}
 	return m, nil
 }
@@ -83,7 +89,17 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 // dir is -1 for wheel up, +1 for wheel down.
 func (m Model) mouseWheel(dir int) (tea.Model, tea.Cmd) {
 	switch m.mode {
+	case viewHelp:
+		lines, pageSize, offset := m.helpPage()
+		m.helpScroll = max(0, min(offset+dir, len(lines)-pageSize))
 	case viewMain:
+		if m.fleetMain {
+			next := m.allSel + dir
+			if next >= 0 && next < len(m.allRows()) {
+				m.allSel = next
+			}
+			return m, nil
+		}
 		doms := m.visibleDomains()
 		next := m.selected + dir
 		if next < 0 || next >= len(doms) {
@@ -120,13 +136,6 @@ func (m Model) mouseWheel(dir int) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.snapshotsSel = next
-	case viewAll:
-		rows := len(m.allRows())
-		next := m.allSel + dir
-		if next < 0 || next >= rows {
-			return m, nil
-		}
-		m.allSel = next
 	case viewDetail:
 		// Wheel in the XML detail view scrolls the body, one line per tick.
 		m.detailScroll += dir

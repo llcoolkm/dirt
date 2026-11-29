@@ -13,8 +13,8 @@ I worked almost exclusively in the console and have been missing a simple TUI to
 ## Features
 
 - **Live VM table** — name, state, IP, OS, vCPU, memory, MEM%, CPU%, uptime, IO-R, IO-W. Optional columns toggleable via `:columns`: coloured `cpu_bar`/`mem_bar`/`disk_bar` mini-bars, split `net_rx`/`net_tx`, `autostart`, `persistent`, `arch`, `tag`
-- **Multi-host fleet view** — `:all` (alias `:fleet`) connects to every host in `hosts.yaml` and renders one unified VM list with a HOST column. Per-row lifecycle actions (start/shutdown/reboot/pause) dispatched to the correct backend; only the affected host is re-sampled afterwards. Per-host errors surface as a footer rather than blanking out reachable rows
-- **Sortable columns everywhere** — `:sort <col> [desc]` or click any column header. Every data-bearing column in `:vm` is sortable (incl. IO-R / IO-W / NET-RX / NET-TX / AUTO / PERS / ARCH / DISK / CPU / MEM bars). Subviews (`:net`, `:pool`, `:vol`, `:host`, `:all`) all carry the same convention
+- **Multi-host dashboard** — When `~/.config/dirt/hosts` lists multiple endpoints, `dirt` opens the main VM table across those hosts. The HOST column identifies each VM's owner. Use `:host` and press Enter on a host to see its VMs, or use `:all` to show every configured host. `:vm` opens the VM list for the current selection. Saved host marks apply at startup and to `:fleet`. Use `-uri` to start on one endpoint. Enter opens the selected VM on its owning host.
+- **Sortable columns everywhere** — `:sort <col> [desc]` or click any column header. Every data-bearing column in `:vm` is sortable (incl. IO-R / IO-W / NET-RX / NET-TX / AUTO / PERS / ARCH / DISK / CPU / MEM bars). Subviews (`:net`, `:pool`, `:vol`, `:host`) all carry the same convention
 - **Marks and bulk operations** — `space` to mark a row, `*` to invert, `:mark all/invert/none` for bulk; `s/S/D/R/p/U` then act on the marked set with a single confirmation. Mass undefine above 20 demands a typed phrase
 - **Vim numeric prefixes** — `5j`, `20G`, `5<space>` (mark next 5)
 - **Grouping & folding** — `:group os|state|arch|tag|none` clusters rows under aggregate headers; `z` folds/unfolds the group at the cursor
@@ -206,8 +206,9 @@ Press `?` inside `dirt` for the full help modal. The essentials:
 | `:snap` | snapshots of selected VM |
 | `:net` | libvirt networks |
 | `:pool` | storage pools (and drill-down into volumes) |
-| `:host` | list of known libvirt endpoints (switch hypervisors) |
-| `:all` (`:fleet`) | aggregated VM list across all hosts, with per-row actions |
+| `:host` | choose one host and press Enter to show its VMs |
+| `:all` | show VMs on every configured host |
+| `:fleet` | show VMs on marked hosts (all configured hosts when unmarked) |
 | `:perf` | performance graphs for selected VM |
 | `:jobs` | background jobs (migrations, snapshots, clone) |
 | `:resume` | bulk-resume marked paused VMs (or cursor row) |
@@ -217,8 +218,8 @@ Press `?` inside `dirt` for the full help modal. The essentials:
 | `:config` | open config in `$EDITOR`, reload on save |
 | `:save` (`:w`, `:write`) | persist runtime preferences to `~/.local/state/dirt/state.yaml` |
 | `:wq` (`:x`) | save and quit |
-| `:vm` | back to VM list |
-| `:help` | open help screen |
+| `:vm` | open the VM list and keep the current host selection |
+| `:help` | open scrollable help (arrows, PgUp/PgDn, or mouse wheel) |
 | `:q` | quit |
 
 ### Snapshots view
@@ -266,7 +267,7 @@ The TYPE column shows whether a lease is `static` (backed by a `<dhcp><host>` re
 | Key | Action |
 |-----|--------|
 | `j` / `k` | navigate hosts |
-| `Enter` | connect to selected host (async, with 5s timeout) |
+| `Enter` | show VMs for the selected host |
 | `a` | add a new host — two-step prompt (`name`, then `uri`) |
 | `e` | open the hosts file in `$EDITOR`; reloads on exit |
 | `R` / `F5` | re-probe all hosts |

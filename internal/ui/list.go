@@ -239,6 +239,9 @@ func filterActiveColumns(all []column, visibility map[string]bool) []column {
 // "sort_by" string. Unknown values fall through to sortByState so an
 // invalid config still produces a sensible default.
 func sortColumnFromID(id string) sortColumn {
+	if id == "host" {
+		return sortByHost
+	}
 	for _, c := range vmColumns {
 		if c.id == id && c.sort != 0 {
 			return c.sort
@@ -424,12 +427,18 @@ func renderHeaderRow(cols []column, active sortColumn, desc bool, nCols int) str
 // leading char doubles as the mark glyph: "✓" for marked rows, space
 // otherwise — so marks stay visible without stealing column width.
 func renderDataRow(cols []column, d lv.Domain, h *domHistory, qga lv.GuestUptime, selected, marked bool, nCols int) string {
-	if nCols > len(cols) {
-		nCols = len(cols)
-	}
-	cells := make([]string, 0, nCols)
-	for _, c := range cols[:nCols] {
-		raw := c.render(d, h, qga)
+	return renderVMTableRow(cols[:min(len(cols), nCols)], d, h, qga, selected, marked, "")
+}
+
+func renderVMTableRow(cols []column, d lv.Domain, h *domHistory, qga lv.GuestUptime, selected, marked bool, host string) string {
+	cells := make([]string, 0, len(cols))
+	for _, c := range cols {
+		var raw string
+		if c.sort == sortByHost {
+			raw = truncate(host, c.width)
+		} else {
+			raw = c.render(d, h, qga)
+		}
 		// Stripping ANSI is essential for selected rows: an inner
 		// `\x1b[m` reset (from a coloured bar or state cell) would
 		// terminate the rowSelected style mid-row.

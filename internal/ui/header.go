@@ -108,7 +108,10 @@ func (m Model) runningVMBox(d lv.Domain, boxWidth int) string {
 
 	cpuLine := buildCPULine("CPU  ", h.currentCPU(), inner)
 	memLine := buildVMMemLine(d, inner)
-	swapLine := buildVMSwapLine(d, h, m.swap[d.Name], m.guestOS[d.Name], inner)
+	swapLine := headerLabel.Render("SWAP ") + headerValue.Render("—")
+	if !m.fleetMain {
+		swapLine = buildVMSwapLine(d, h, m.swap[d.Name], m.guestOS[d.Name], inner)
+	}
 	diskLine := buildVMDiskLine(h, inner)
 	netLine := buildVMNetLine(h, inner)
 	storeLine := buildVMStorageLine(d, h)

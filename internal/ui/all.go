@@ -7,35 +7,14 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/llcoolkm/dirt/internal/backend"
 	"github.com/llcoolkm/dirt/internal/config"
 	"github.com/llcoolkm/dirt/internal/lv"
 )
 
-// Aggregated-view column widths. Independent from the main list so
-// changes here don't disturb :vm.
-const (
-	allHostW  = 14
-	allNameW  = 22
-	allStateW = 9
-	allIPW    = 16
-	allOSW    = 18
-	allVCPUW  = 4
-	allMemW   = 9
-)
-
-// Aggregated-view sort columns. Index into the click-target widths
-// list and into the sortedAllRows comparator switch.
-const (
-	allColHost int = iota
-	allColName
-	allColState
-	allColIP
-	allColOS
-	allColVCPU
-	allColMem
-	allColMax
-)
+// Fleet rows include their libvirt host ahead of the configured VM columns.
+var fleetHostColumn = column{id: "host", label: "HOST", width: 14, sort: sortByHost, leftAlign: true, required: true}
 
 // allRow is a VM bundled with the nick of the host it lives on.
 // The nick is the display key; backends are indexed by it.
@@ -80,12 +59,13 @@ type allActionResultMsg struct {
 // the list that we don't already have a backend for. Each host's
 // result arrives independently as an allBackendOpenedMsg so the UI
 // fills in progressively.
-func allOpenBackendsCmd(hosts []config.Host, have map[string]backend.Backend) tea.Cmd {
+func allOpenBackendsCmd(hosts []config.Host, have map[string]backend.Backend, opening map[string]string) tea.Cmd {
 	cmds := make([]tea.Cmd, 0, len(hosts))
 	for _, h := range hosts {
-		if _, ok := have[h.Name]; ok {
+		if _, ok := have[h.Name]; ok || opening[h.Name] == h.URI {
 			continue
 		}
+		opening[h.Name] = h.URI
 		h := h
 		cmds = append(cmds, func() tea.Msg {
 			c, err := lv.New(h.URI)
@@ -158,74 +138,60 @@ func (m Model) allRows() []allRow {
 			rows = append(rows, allRow{host: nick, dom: d})
 		}
 	}
-	flip := func(b bool) bool {
-		if m.allSortDesc {
-			return !b
-		}
-		return b
-	}
-	sort.SliceStable(rows, func(i, j int) bool {
+	sort.Slice(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
-		switch m.allSortIdx {
-		case allColName:
-			if a.dom.Name != b.dom.Name {
-				return flip(a.dom.Name < b.dom.Name)
-			}
-		case allColState:
-			if a.dom.State != b.dom.State {
-				// Running first when ascending — matches :vm sortByState.
-				if a.dom.State == lv.StateRunning {
-					return flip(true)
-				}
-				if b.dom.State == lv.StateRunning {
-					return flip(false)
-				}
-				return flip(a.dom.State < b.dom.State)
-			}
-		case allColIP:
-			if a.dom.IP != b.dom.IP {
-				return flip(a.dom.IP < b.dom.IP)
-			}
-		case allColOS:
-			if a.dom.OS != b.dom.OS {
-				return flip(a.dom.OS < b.dom.OS)
-			}
-		case allColVCPU:
-			if a.dom.NrVCPU != b.dom.NrVCPU {
-				return flip(a.dom.NrVCPU > b.dom.NrVCPU)
-			}
-		case allColMem:
-			if a.dom.MaxMemKB != b.dom.MaxMemKB {
-				return flip(a.dom.MaxMemKB > b.dom.MaxMemKB)
-			}
-		default: // allColHost
+		if m.sortColumn == sortByHost {
 			if a.host != b.host {
-				return flip(a.host < b.host)
+				if m.sortDesc {
+					return a.host > b.host
+				}
+				return a.host < b.host
 			}
+			return a.dom.Name < b.dom.Name
 		}
-		// Deterministic tiebreak: host nick, then VM name.
-		if a.host != b.host {
-			return a.host < b.host
+		ha, hb := m.allHistory[a.host][a.dom.UUID], m.allHistory[b.host][b.dom.UUID]
+		if m.lessDomainMetrics(a.dom, b.dom, ha, hb, lv.GuestUptime{}, lv.GuestUptime{}) {
+			return true
 		}
-		return a.dom.Name < b.dom.Name
+		// Identical names are common across hosts. Break ties consistently
+		// regardless of the order snapshots arrived or maps iterate.
+		return a.dom.Name == b.dom.Name && a.host < b.host &&
+			!m.lessDomainMetrics(b.dom, a.dom, hb, ha, lv.GuestUptime{}, lv.GuestUptime{})
 	})
 	return rows
 }
 
-// allHeaderClick maps a click on the aggregated view's header row to
-// a column and applies it as the new sort key. Same column toggles
-// direction.
-func (m Model) allHeaderClick(x int) Model {
-	widths := []int{allHostW, allNameW, allStateW, allIPW, allOSW, allVCPUW, allMemW}
-	idx, ok := clickedHeaderColIdx(x, widths)
-	if !ok {
-		return m
+func (m Model) fleetColumns() []column {
+	cols := m.activeColumns
+	if len(cols) == 0 {
+		cols = vmColumns
 	}
-	if m.allSortIdx == idx {
-		m.allSortDesc = !m.allSortDesc
-	} else {
-		m.allSortIdx = idx
-		m.allSortDesc = false
+	cols = append([]column{fleetHostColumn}, cols...)
+	// On narrow screens keep the host and VM name visible together.
+	inner := max(1, m.contentWidth()-borderWidth-2)
+	if columnsWidth(cols[:2]) > inner {
+		cols[0].width = max(4, min(cols[0].width, inner/3))
+		cols[1].width = max(4, inner-cols[0].width-3)
+	}
+	n := len(cols)
+	for n > 2 && columnsWidth(cols[:n]) > inner {
+		n--
+	}
+	return cols[:n]
+}
+
+func (m Model) allHeaderClick(x int) Model {
+	cols := m.fleetColumns()
+	widths := make([]int, len(cols))
+	for i, c := range cols {
+		widths[i] = c.width
+	}
+	if i, ok := clickedHeaderColIdx(x, widths); ok {
+		if col := cols[i].sort; m.sortColumn == col {
+			m.sortDesc = !m.sortDesc
+		} else {
+			m.sortColumn, m.sortDesc = col, false
+		}
 	}
 	return m
 }
@@ -241,153 +207,143 @@ func matchesAllFilter(d lv.Domain, host, filter string) bool {
 
 // ────────────────────────── Render ──────────────────────────
 
+// The fleet dashboard reserves room for the VM list and its prompts even on
+// a short terminal. Mouse hit testing uses the same dimensions.
+func (m Model) allHeaderHeight() int {
+	h := m.headerPaneHeight()
+	if m.height > 0 {
+		h = min(h, max(0, m.height-6))
+	}
+	return h
+}
+
+func (m Model) allViewport(total int) (start, end int) {
+	height := m.height
+	if height <= 0 {
+		height = 24
+	}
+	body := max(1, height-m.allHeaderHeight()-4) // table borders, column headers, prompt
+	if len(m.allErrs) > 0 {
+		body = max(1, body-1)
+	}
+	start = max(0, min(m.allSel-body+1, total-body))
+	return start, min(total, start+body)
+}
+
 func (m Model) allView() string {
 	width := m.contentWidth()
-
-	// Title with quick connection summary.
-	connected, failed := 0, 0
-	for nick := range m.allBackends {
-		if m.allErrs[nick] != nil {
-			failed++
-		} else {
-			connected++
-		}
-	}
-	for nick := range m.allErrs {
-		if _, ok := m.allBackends[nick]; !ok {
-			failed++
-		}
-	}
-	title := headerTitle.Render("all hosts") +
-		headerLabel.Render(fmt.Sprintf("   %d up · %d down", connected, failed))
-
-	active := m.allSortIdx
-	desc := m.allSortDesc
-	header := listHeaderRow.Render(" " + strings.Join([]string{
-		padRight(arrowedHeader("HOST", active == allColHost, desc), allHostW),
-		padRight(arrowedHeader("NAME", active == allColName, desc), allNameW),
-		padRight(arrowedHeader("STATE", active == allColState, desc), allStateW),
-		padRight(arrowedHeader("IP", active == allColIP, desc), allIPW),
-		padRight(arrowedHeader("OS", active == allColOS, desc), allOSW),
-		padLeft(arrowedHeader("vCPU", active == allColVCPU, desc), allVCPUW),
-		padLeft(arrowedHeader("MEM", active == allColMem, desc), allMemW),
-	}, "  "))
-
-	rows := []string{header}
-
-	if m.filtering || m.filter != "" {
-		rows = append(rows, " "+headerLabel.Render(fmt.Sprintf("filter: %q", m.filter)))
-	}
-
 	all := m.allRows()
+	cols := m.fleetColumns()
+	rows := []string{renderHeaderRow(cols, m.sortColumn, m.sortDesc, len(cols))}
+	start, end := m.allViewport(len(all))
+	for i := start; i < end; i++ {
+		r := all[i]
+		rows = append(rows, renderVMTableRow(cols, r.dom, m.allHistory[r.host][r.dom.UUID], lv.GuestUptime{}, i == m.allSel, false, r.host))
+	}
 	if len(all) == 0 {
-		dim := lipgloss.NewStyle().Foreground(colDimmed).Italic(true)
-		if len(m.allBackends) == 0 && len(m.allErrs) == 0 {
-			rows = append(rows, "", dim.Render("  connecting…"))
-		} else if m.filter != "" {
-			rows = append(rows, "", dim.Render("  no VMs match filter"))
-		} else {
-			rows = append(rows, "", dim.Render("  no VMs"))
+		hint := "no VMs" + filterSuffix(m.filter)
+		if len(m.allSnapshots) == 0 && len(m.allErrs) == 0 {
+			hint = "connecting…"
 		}
-	} else {
-		for i, r := range all {
-			rows = append(rows, renderAllRow(r, i == m.allSel))
+		rows = append(rows, headerLabel.Render(" "+hint))
+	}
+	for i, line := range rows {
+		rows[i] = ansi.Truncate(line, max(1, width-4), "")
+	}
+	table := listBox.Width(max(1, width-borderWidth)).Render(strings.Join(rows, "\n"))
+	var parts []string
+	if h := m.allHeaderHeight(); h > 0 {
+		header := strings.Split(m.fleetDashboardHeader(all), "\n")
+		for len(header) < h {
+			header = append(header, "")
+		}
+		parts = append(parts, strings.Join(header[:h], "\n"))
+	}
+	parts = append(parts, table)
+	var errors []string
+	for host, err := range m.allErrs {
+		if err != nil {
+			errors = append(errors, host+": "+shortErr(err))
 		}
 	}
+	if len(errors) > 0 {
+		sort.Strings(errors)
+		parts = append(parts, errorStyle.Render(ansi.Truncate(strings.Join(errors, " · "), width, "…")))
+	}
+	parts = append(parts, strings.SplitN(m.statusView(), "\n", 2)[0])
+	return m.clipToScreen(strings.Join(parts, "\n"))
+}
 
-	// Per-host error footer — quietly note unreachable hosts so the
-	// sysadmin sees at a glance which connections failed.
-	if failed > 0 {
-		nicks := make([]string, 0, len(m.allErrs))
-		for nick, err := range m.allErrs {
-			if err != nil {
-				nicks = append(nicks, nick)
+func (m Model) fleetDashboardHeader(rows []allRow) string {
+	width := m.contentWidth()
+	vmWidth, hostWidth := width, width
+	wide := width >= sideBySideMinWidth
+	if wide {
+		vmWidth = width / 2
+		hostWidth = width - vmWidth
+	}
+	vm := m.emptyVMBox(vmWidth)
+	healthy := 0
+	for nick := range m.allSnapshots {
+		if m.allErrs[nick] == nil {
+			healthy++
+		}
+	}
+	hostLines := []string{headerTitle.Render("all hosts") + headerLabel.Render(fmt.Sprintf("   %d up · %d down", healthy, len(m.allErrs)))}
+	if m.allSel >= 0 && m.allSel < len(rows) {
+		r := rows[m.allSel]
+		// Never apply guest-agent data from the single-host connection to a
+		// same-named domain on another endpoint.
+		sample := Model{fleetMain: true, history: m.allHistory[r.host]}
+		if r.dom.State == lv.StateRunning {
+			vm = sample.runningVMBox(r.dom, vmWidth)
+		} else {
+			vm = sample.idleVMBox(r.dom, vmWidth)
+		}
+		snap := m.allSnapshots[r.host]
+		var running int
+		var cpus uint
+		var memory uint64
+		for _, d := range snap.Domains {
+			if d.State == lv.StateRunning {
+				running++
+				cpus += d.NrVCPU
+				memory += d.MaxMemKB
 			}
 		}
-		sort.Strings(nicks)
-		rows = append(rows, "")
-		for _, nick := range nicks {
-			rows = append(rows, "  "+errorStyle.Render(fmt.Sprintf("✗ %s: %s", nick, shortErr(m.allErrs[nick]))))
-		}
+		hostLines = append(hostLines, headerTitle.Render("host: "+r.host),
+			fmt.Sprintf("VMs  %d running / %d total", running, len(snap.Domains)),
+			fmt.Sprintf("Running VMs  %d vCPU · %s configured RAM", cpus, formatKB(memory)))
 	}
-
-	pane := listBox.Width(width - borderWidth).Render(lipgloss.JoinVertical(lipgloss.Left,
-		append([]string{title, ""}, rows...)...))
-
-	bottom := allStatusBar(m, width)
-	return lipgloss.JoinVertical(lipgloss.Left, pane, bottom)
-}
-
-func renderAllRow(r allRow, selected bool) string {
-	d := r.dom
-
-	state := d.State.String()
-	stateStyle := stateShutoff
-	switch d.State {
-	case lv.StateRunning:
-		stateStyle = stateRunning
-	case lv.StatePaused:
-		stateStyle = statePaused
-	case lv.StateCrashed:
-		stateStyle = stateCrashed
+	for i, line := range hostLines {
+		hostLines[i] = ansi.Truncate(line, max(1, hostWidth-4), "…")
 	}
-
-	mem := "—"
-	if d.MaxMemKB > 0 {
-		mem = formatBytes(float64(d.MemoryKB) * 1024)
+	host := headerBox.Width(max(1, hostWidth-borderWidth)).Height(7).Render(strings.Join(hostLines, "\n"))
+	if wide {
+		return lipgloss.JoinHorizontal(lipgloss.Top, vm, host)
 	}
-
-	cells := []string{
-		padRight(truncate(r.host, allHostW), allHostW),
-		padRight(truncate(d.Name, allNameW), allNameW),
-		padRight(state, allStateW),
-		padRight(truncate(d.IP, allIPW), allIPW),
-		padRight(truncate(d.OS, allOSW), allOSW),
-		padLeft(fmt.Sprintf("%d", d.NrVCPU), allVCPUW),
-		padLeft(mem, allMemW),
-	}
-	if selected {
-		return rowSelected.Render(" " + strings.Join(cells, "  "))
-	}
-	fg := lipgloss.NewStyle().Foreground(colFG)
-	rendered := []string{
-		fg.Render(cells[0]),
-		fg.Render(cells[1]),
-		stateStyle.Render(padRight(state, allStateW)),
-		fg.Render(cells[3]),
-		fg.Render(cells[4]),
-		fg.Render(cells[5]),
-		fg.Render(cells[6]),
-	}
-	return " " + strings.Join(rendered, "  ")
-}
-
-func allStatusBar(m Model, width int) string {
-	if m.filtering {
-		return statusBar.Width(width).Render(" " + headerLabel.Render("filter: ") + m.filter +
-			lipgloss.NewStyle().Foreground(colAccent).Render("█") +
-			headerLabel.Render("   (enter to apply, esc to cancel)"))
-	}
-	return statusBar.Width(width).Render(" " +
-		key("j/k") + " nav  " +
-		key("s") + " start  " +
-		key("S") + " stop  " +
-		key("r") + " reboot  " +
-		key("p") + " pause/resume  " +
-		key("/") + " filter  " +
-		key("R") + " refresh  " +
-		key("esc") + " back")
+	return lipgloss.JoinVertical(lipgloss.Left, host, vm)
 }
 
 // ────────────────────────── Mode entry / keys ──────────────────────────
 
 // enterAllView switches to the aggregated view and kicks off any
 // missing host connections plus an immediate refresh of those
-// already open. Honours hostMarks: when at least one mark is set,
-// only those hosts are included; an empty set means "every host".
+// already open. The current scope determines which hosts participate.
 func (m Model) enterAllView() (Model, tea.Cmd) {
-	m.mode = viewAll
-	m.allSel = 0
+	m.mode = viewMain
+	if !m.fleetMain {
+		m.allSel = 0
+	}
+	m.fleetMain = true
+	m.autoFleet = false
+	m.fleetReturnFilter = nil
+	if m.allHistory == nil {
+		m.allHistory = make(map[string]map[string]*domHistory)
+	}
+	if m.allOpening == nil {
+		m.allOpening = make(map[string]string)
+	}
 	if m.allBackends == nil {
 		m.allBackends = make(map[string]backend.Backend)
 	}
@@ -405,7 +361,7 @@ func (m Model) enterAllView() (Model, tea.Cmd) {
 	m.pruneUnmarkedBackends(hosts)
 
 	cmds := []tea.Cmd{
-		allOpenBackendsCmd(hosts, m.allBackends),
+		allOpenBackendsCmd(hosts, m.allBackends, m.allOpening),
 	}
 	if len(m.allBackends) > 0 {
 		cmds = append(cmds, allRefreshCmd(m.allBackends))
@@ -417,6 +373,9 @@ func (m Model) enterAllView() (Model, tea.Cmd) {
 // the aggregated view. Marks empty (or all-false) means "every host"
 // so first-time users see something when they enter :all.
 func (m Model) fleetHosts() []config.Host {
+	if m.allConfigured {
+		return m.hosts
+	}
 	anyMark := false
 	for _, on := range m.hostMarks {
 		if on {
@@ -438,30 +397,48 @@ func (m Model) fleetHosts() []config.Host {
 
 // pruneUnmarkedBackends closes and drops any open backend whose host
 // is no longer in keep (typically the current fleet set). Called when
-// re-entering :all or refreshing so unmarking a host actually severs
+// re-entering :fleet or refreshing so unmarking a host actually severs
 // its connection instead of leaving it ticking in the background.
 func (m *Model) pruneUnmarkedBackends(keep []config.Host) {
-	wanted := make(map[string]bool, len(keep))
+	wanted := make(map[string]string, len(keep))
 	for _, h := range keep {
-		wanted[h.Name] = true
+		wanted[h.Name] = h.URI
 	}
 	for nick, c := range m.allBackends {
-		if wanted[nick] {
+		if c != nil && wanted[nick] == c.URI() {
 			continue
 		}
 		if c != nil {
 			c.Close()
 		}
 		delete(m.allBackends, nick)
+	}
+	for nick, snap := range m.allSnapshots {
+		uri, keep := wanted[nick]
+		if keep && (m.allBackends[nick] != nil || (snap != nil && snap.URI == uri)) {
+			continue
+		}
 		delete(m.allSnapshots, nick)
+		delete(m.allHistory, nick)
 		delete(m.allErrs, nick)
+	}
+	for nick, uri := range m.allOpening {
+		if wanted[nick] != uri {
+			delete(m.allOpening, nick)
+		}
+	}
+	for nick := range m.allErrs {
+		if _, ok := wanted[nick]; !ok {
+			delete(m.allErrs, nick)
+		}
 	}
 }
 
-// CloseAllBackends releases every backend opened for the aggregated
-// view. Call from main.go's shutdown hook after tea.Program.Run
-// returns so SSH-backed connections don't linger.
-func (m Model) CloseAllBackends() {
+// Close releases the current connection and every fleet connection.
+func (m Model) Close() {
+	if m.client != nil {
+		m.client.Close()
+	}
 	for _, c := range m.allBackends {
 		if c != nil {
 			c.Close()
@@ -477,69 +454,122 @@ func (m Model) handleAllKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.filtering {
 		return m.handleFilterKey(msg)
 	}
+	if m.fleetConfirm != nil {
+		cmd := m.fleetConfirm
+		m.fleetConfirm = nil
+		m.confirming = false
+		m.confirmName, m.confirmAction = "", ""
+		if msg.String() == "y" {
+			return m, cmd
+		}
+		return m, nil
+	}
 	switch msg.String() {
+	case "q", "ctrl+c":
+		return m, tea.Quit
 	case "?":
 		m.prevMode = m.mode
 		m.mode = viewHelp
 		return m, nil
-	case "esc", "q":
-		m.mode = viewMain
+	case "esc":
+		m.filter = ""
 		return m, nil
 	case "/":
 		m.filtering = true
 		m.filter = ""
+		m.allSel = 0
 		return m, nil
 	case ":":
 		m.commanding = true
 		m.command = ""
 		return m, nil
-	case "R", "F5":
-		// Re-attempt failed hosts and refresh any open ones, honouring
-		// the current fleet selection (so newly-unmarked hosts drop
-		// out on refresh, not just on next :all entry).
-		hosts := m.fleetHosts()
-		m.pruneUnmarkedBackends(hosts)
-		for nick, err := range m.allErrs {
-			if err != nil {
-				delete(m.allErrs, nick)
+	case "r", "f5", "F5":
+		return m.enterAllView()
+	case "s", "S", "R", "p":
+		row, client, ok := m.currentAllTarget()
+		if !ok {
+			return m, nil
+		}
+		var action string
+		var fn func(string) error
+		switch msg.String() {
+		case "s":
+			if row.dom.State != lv.StateRunning {
+				return m, allActionCmd(row.host, "start", row.dom.Name, client, client.Start)
 			}
-		}
-		cmds := []tea.Cmd{
-			allOpenBackendsCmd(hosts, m.allBackends),
-			allRefreshCmd(m.allBackends),
-		}
-		return m, tea.Batch(cmds...)
-	case "s":
-		if r, c, ok := m.currentAllTarget(); ok && r.dom.State != lv.StateRunning {
-			return m, allActionCmd(r.host, "start", r.dom.Name, c, c.Start)
-		}
-		return m, nil
-	case "S":
-		if r, c, ok := m.currentAllTarget(); ok && r.dom.State == lv.StateRunning {
-			return m, allActionCmd(r.host, "shutdown", r.dom.Name, c, c.Shutdown)
-		}
-		return m, nil
-	case "r":
-		if r, c, ok := m.currentAllTarget(); ok && r.dom.State == lv.StateRunning {
-			return m, allActionCmd(r.host, "reboot", r.dom.Name, c, c.Reboot)
-		}
-		return m, nil
-	case "p":
-		if r, c, ok := m.currentAllTarget(); ok {
-			switch r.dom.State {
-			case lv.StateRunning:
-				return m, allActionCmd(r.host, "pause", r.dom.Name, c, c.Suspend)
-			case lv.StatePaused:
-				return m, allActionCmd(r.host, "resume", r.dom.Name, c, c.Resume)
+		case "S":
+			action, fn = "shutdown", client.Shutdown
+		case "R":
+			action, fn = "reboot", client.Reboot
+		case "p":
+			if row.dom.State == lv.StatePaused {
+				return m, allActionCmd(row.host, "resume", row.dom.Name, client, client.Resume)
 			}
+			action, fn = "pause", client.Suspend
 		}
+		if fn != nil && row.dom.State == lv.StateRunning {
+			m.confirming = true
+			m.confirmAction = action
+			m.confirmName = row.dom.Name + "@" + row.host
+			m.fleetConfirm = allActionCmd(row.host, action, row.dom.Name, client, fn)
+		}
+		return m, nil
+	case "enter", "x", "o", "c", "v", "e", "D", "U", "A", "X", "C", "M":
+		focused, load, ok := m.focusFleetRow()
+		if !ok {
+			return focused, nil
+		}
+		next, action := focused.handleNormalKey(msg)
+		drilled := next.(Model)
+		if drilled.mode != viewMain {
+			filter := m.filter
+			drilled.fleetReturnFilter = &filter
+		}
+		return drilled, tea.Batch(load, action)
+	case " ", "*", "z":
+		m.flashf("select a host with :host for marking and grouping")
+		return m, nil
+	case "pgdown", "ctrl+d":
+		m.allSel = max(0, min(len(m.allRows())-1, m.allSel+m.listBodyHeight()))
+		return m, nil
+	case "pgup", "ctrl+u":
+		m.allSel = max(0, m.allSel-m.listBodyHeight())
 		return m, nil
 	}
-	rows := m.allRows()
-	if navSelect(msg.String(), &m.allSel, len(rows)) {
-		return m, nil
-	}
+	navSelect(msg.String(), &m.allSel, len(m.allRows()))
 	return m, nil
+}
+
+// focusFleetRow transfers the selected host to the single-host controls.
+// Resolve the row before changing context: names and UUIDs can repeat on
+// different libvirt connections.
+func (m Model) focusFleetRow() (Model, tea.Cmd, bool) {
+	row, client, ok := m.currentAllTarget()
+	if !ok {
+		m.flashf("no VM selected")
+		return m, nil, false
+	}
+	snap := m.allSnapshots[row.host]
+	m.fleetMain = false
+	m.mode = viewMain
+	var load tea.Cmd
+	if m.client == nil || client.URI() != m.client.URI() {
+		delete(m.allBackends, row.host)
+		m, load = m.applyConnected(connectedMsg{client: client, uri: client.URI(), nick: row.host})
+	}
+	m.snap = snap
+	m.filter = ""
+	m.clearMarks()
+	delete(m.foldedGroups, groupKeyFor(row.dom, m.groupBy))
+	for i, d := range m.visibleDomains() {
+		if d.Name == row.dom.Name && d.UUID == row.dom.UUID {
+			m.selected = i
+			m.offset = 0
+			return m, load, true
+		}
+	}
+	m.flashf("VM disappeared: %s@%s", row.dom.Name, row.host)
+	return m, load, false
 }
 
 // currentAllTarget returns the row at the cursor and its backend, or
