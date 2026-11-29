@@ -438,6 +438,9 @@ func renderVMTableRow(cols []column, d lv.Domain, h *domHistory, qga lv.GuestUpt
 			raw = truncate(host, c.width)
 		} else {
 			raw = c.render(d, h, qga)
+			if c.sort == sortByName && c.width < colNameW {
+				raw = ansi.Truncate(raw, c.width, "…")
+			}
 		}
 		// Stripping ANSI is essential for selected rows: an inner
 		// `\x1b[m` reset (from a coloured bar or state cell) would

@@ -151,7 +151,7 @@ func TestFleetVMMarksFollowHostAndUUID(t *testing.T) {
 	if m.markCount() != 1 || m.isMarked(rows[0].markKey()) || !m.isMarked(rows[1].markKey()) {
 		t.Fatal("Space should mark just the VM on the selected host")
 	}
-	if view := stripANSI(m.View()); !strings.Contains(view, "✓b") || !strings.Contains(view, "1 marked") {
+	if view := stripANSI(m.View()); !strings.Contains(view, "✓duplicate") || !strings.Contains(view, "1 marked") {
 		t.Fatalf("VM list did not display a marked row and count:\n%s", view)
 	}
 	m.allSel = 0

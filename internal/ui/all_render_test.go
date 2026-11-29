@@ -105,7 +105,12 @@ func TestFleetDashboardUsesConfiguredColumnsAndSelectedHostMetrics(t *testing.T)
 		t.Errorf("unexpected column or missing-agent hint:\n%s", out)
 	}
 	m = m.allHeaderClick(3)
-	m = m.allHeaderClick(3)
+	if m.sortColumn != sortByName {
+		t.Fatal("first column should sort by VM name")
+	}
+	hostX := 3 + colNameW + 2
+	m = m.allHeaderClick(hostX)
+	m = m.allHeaderClick(hostX)
 	if !m.sortDesc || m.sortColumn != sortByHost || m.allRows()[0].host != "prod" {
 		t.Error("clicking HOST twice did not sort hosts descending")
 	}

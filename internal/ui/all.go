@@ -13,7 +13,7 @@ import (
 	"github.com/llcoolkm/dirt/internal/lv"
 )
 
-// Fleet rows include their libvirt host ahead of the configured VM columns.
+// Fleet rows include their libvirt host immediately after the VM name.
 var fleetHostColumn = column{id: "host", label: "HOST", width: 14, sort: sortByHost, leftAlign: true, required: true}
 
 // allRow is a VM bundled with the nick of the host it lives on.
@@ -152,12 +152,12 @@ func (m Model) fleetColumns() []column {
 	if len(cols) == 0 {
 		cols = vmColumns
 	}
-	cols = append([]column{fleetHostColumn}, cols...)
+	cols = append([]column{cols[0], fleetHostColumn}, cols[1:]...)
 	// On narrow screens keep the host and VM name visible together.
 	inner := max(1, m.contentWidth()-borderWidth-2)
 	if columnsWidth(cols[:2]) > inner {
-		cols[0].width = max(4, min(cols[0].width, inner/3))
-		cols[1].width = max(4, inner-cols[0].width-3)
+		cols[1].width = max(4, min(cols[1].width, inner/3))
+		cols[0].width = max(4, inner-cols[1].width-3)
 	}
 	n := len(cols)
 	for n > 2 && columnsWidth(cols[:n]) > inner {
