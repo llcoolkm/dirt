@@ -11,7 +11,7 @@ All notable changes to dirt are documented here.
 - When a dashboard sorted by HOST switches to a single host, the list shows its effective NAME sort and direction.
 - Tagged builds now run on GitHub-hosted runners. The release workflow packages a Linux amd64 archive and a SHA-256 checksum.
 
-Users upgrading from the previous tag, v0.10.1, also receive the guest OS, swap reporting and static DHCP changes described under v0.11.0 below.
+Users upgrading from v0.10.1 also receive the guest OS, swap reporting and static DHCP changes described under v0.11.0 below.
 
 ## v0.11.0 — 2026-08-12
 
