@@ -2,7 +2,7 @@
 
 All notable changes to dirt are documented here.
 
-## v0.11.1 — proposed
+## v0.11.1 — 2026-11-30
 
 - See VMs from multiple libvirt hosts in one dashboard. The VM name comes first, followed by its host. Filtering matches host names as well as VM details.
 - Use `:host server02` to select a configured host, or use Space in `:host` to mark several hosts and Esc to show their VMs. `:all` shows every configured host, `:fleet` restores the marked set, and `:vm` returns to the list with its current host selection.
