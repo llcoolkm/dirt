@@ -2,6 +2,17 @@
 
 All notable changes to dirt are documented here.
 
+## v0.11.1 — 2026-11-30
+
+- See VMs from multiple libvirt hosts in one dashboard. The VM name comes first, followed by its host. Filtering matches host names as well as VM details.
+- Use `:host server02` to select a configured host, or use Space in `:host` to mark several hosts and Esc to show their VMs. `:all` shows every configured host, `:fleet` restores the marked set, and `:vm` returns to the list with its current host selection.
+- Mark individual VMs with Space in the combined list. Marks follow the VM on its owning host across sorting, filtering and refresh. Bulk confirmations account for hidden targets.
+- Help keeps its title visible on small terminals and scrolls with the arrow keys, Page Up/Down or the mouse wheel.
+- When a dashboard sorted by HOST switches to a single host, the list shows its effective NAME sort and direction.
+- Tagged builds now run on GitHub-hosted runners. The release workflow packages a Linux amd64 archive and a SHA-256 checksum.
+
+Users upgrading from v0.10.1 also receive the guest OS, swap reporting and static DHCP changes described under v0.11.0 below.
+
 ## v0.11.0 — 2026-08-12
 
 **Live guest OS, honest SWAP messaging, static DHCP mappings. All three from GitHub issues #1–#3 — thanks @StusBrainDump.**
